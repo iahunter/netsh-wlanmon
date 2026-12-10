@@ -30,7 +30,7 @@ To quit, close the window, or press **Ctrl+C in the PowerShell console**. Both s
 
 ## Using it
 
-The window has a header, a row of status cards, and six pages you switch between with the buttons under the cards.
+The window has a header, a row of status cards, and seven pages you switch between with the buttons under the cards.
 
 ### Header
 - **Wi-Fi adapter:** pick the adapter to watch if you have more than one.
@@ -75,6 +75,28 @@ Shows every access point your adapter can see, one chart each for 2.4, 5 and 6 G
 - Drag the thin bar between the charts and the table to give either one more room.
 - The table lists every AP; click a column header to sort. Columns: SSID, BSSID, Band, Channel, Width, Signal, Signal %, Util %, Clients, Radio, Security.
 - The page refreshes every 5 seconds while it is open. **Scan now** asks the driver for a fresh scan (the list is re-read three times at 4-second intervals, so new results appear within about 12 seconds). The list combines two sources: the `netsh` scan list and the driver's own BSS list. An AP that only the driver reports is still shown, with its security column blank, and the info line says how many were added ("+N from driver list"). **Auto-scan every 10 s while this page is open** (unticked by default) asks the adapter for a fresh scan every 10 seconds while you are on the Spectrum page, which keeps weak and DFS APs in Windows' list much better than waiting for its own scans. Scanning takes the radio off your AP's channel for a moment, so it can cause small latency spikes on the ping graph about every 10 seconds; the page itself carries a yellow warning line about this under the toolbar. Tick it only when you want the fuller Spectrum picture, and untick it while measuring latency. The setting is not saved, so it is off again after a restart. An AP that was heard before but is missing from the latest scan is kept for 2 minutes instead of vanishing: it is drawn faint, greyed in the table with "(last heard Ns ago)" next to its name, and counted in the info line as "held". After 2 minutes without being heard it is dropped. Some APs can be missing from a normal scan, especially weak ones and DFS or 6 GHz channels. Pressing **Scan now** a couple of times usually finds them.
+
+### Survey
+Walk a floor plan, click where you are standing, and build a heat map of what the adapter measured there. Everything stays in this one script; nothing extra to install.
+
+1. **Load floor plan…** and pick a PNG, JPG, BMP, GIF or TIFF image (export a PDF page to an image first; very large images are shrunk to 4000 px on the long side).
+2. **Set scale** (optional): click both ends of a distance you know (a wall, door to door), then enter its length in feet or metres. This adds a scale bar and lets **Reach** be set in real units.
+3. Stand somewhere on the plan and **left-click that spot on the map**. WLANMon measures for the **Measure for** time (default 5 s): signal (averaged over that time), connected AP, channel, TX/RX rate, ping latency and loss, channel utilization, and every AP the driver can hear. A ring fills while it measures, so stay put. Monitoring must be running and the adapter connected.
+4. Repeat around the building. **Click an existing pin** (or right-click it, or pick its row in the table) to select it instead of measuring again; **Delete point** or the Delete key removes it. Hover a pin for its details. Click empty map, more than a pin's width from any pin, to take a new point.
+
+**Maximize map** (or **F11**) hides the header, status cards, page tabs and the two tables so the floor plan fills the window while you walk the survey; the survey toolbars and info line stay. **Restore** (or **Esc**, or **F11** again) brings everything back. Start monitoring before maximizing, because the Start button is in the hidden header. Switching to another page also restores the layout.
+
+**Nearby APs:** the table at the bottom right lists every AP heard at the selected point (SSID, BSSID, band, channel, width, signal, utilization), strongest first, with the AP you were connected to in blue. The AP filter applies. Tick **APs (estimated)** to draw them on the plan as diamonds (amber 2.4 GHz, blue 5 GHz, purple 6 GHz). Windows can't report where an AP is, so each one is placed at the average of the points that heard it, weighted towards where it was loudest: treat it as a rough guide that improves with more points around the AP. BSSIDs that differ only in their last octet (several SSIDs on one radio) share one marker, labelled "SSID +N". With a pin selected, only the APs heard at that pin are drawn, joined to it by dashed lines and labelled with their signal there; with nothing selected, all APs heard at -80 dBm or better are drawn.
+
+**Show** picks what the map colours: signal of the connected AP, strongest AP matching the filter, number of APs heard at or above your minimum-signal threshold, channel utilization, ping latency, ping loss, or receive/transmit rate. Changing it recolours the existing points, nothing is re-measured. **AP filter** uses the Spectrum filter syntax (`ssid:corp band:5`) and applies to the two per-AP metrics, so you can map just one SSID or one band. **Colours** switches between a colour-blind-safe ramp (default, dark purple = poor to yellow = good) and red to green. The legend under the map shows the scale; for latency, loss and utilization lower is better.
+
+**Reach** is how far a measurement's colour spreads before fading out (default 30 ft / 10 m once the scale is set). The map blends nearby points and leaves unmeasured areas clear, so it never claims coverage far from where you actually measured. Untick **Heat map** or **Pins** to see just one.
+
+**Fresh scan at each point** (on by default) asks the adapter to rescan when you click so neighbouring APs are current. Scanning takes the radio off your channel for a moment, so it can cause a brief latency spike or lost ping at that point; untick it when ping results matter more than the AP list.
+
+**Save survey…** writes a `.json` file plus a copy of the floor plan beside it (default folder: `Surveys` inside your log folder). After the first save every new point is saved automatically, and you are asked before closing or replacing a survey with unsaved points. **Open survey…** reloads it, and you can keep adding points. **Export PNG…** saves the plan with heat map, pins and legend as a picture for reports.
+
+Limits: a laptop radio is not a calibrated survey instrument, so use this to find weak spots and compare before/after, not for engineering-grade design. Neighbour-AP data comes from Windows' scan cache and can lag a few seconds. The map interpolates between points and does not model walls. Survey files hold SSIDs, BSSIDs and your floor plan, so handle them as Internal data like the logs.
 
 ### Roaming log
 Every time your BSSID changes it records the time, the old and new BSSID, the channel, your signal before and after, and how long you were disconnected. Select rows and use **Copy selected**, or **Export CSV…** to save the list.

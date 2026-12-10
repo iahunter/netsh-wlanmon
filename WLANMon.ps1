@@ -125,6 +125,10 @@ function Get-DefaultSettings {
         ShowRssi         = $true
         AirScan          = $false
         DnsAuto          = $true
+        SurveyMetric     = 'conn'
+        SurveyColors     = 'safe'
+        SurveyCaptureSec = 5
+        SurveyScan       = $true
         WindowWidth    = 1100
         WindowHeight     = 760
         Targets          = @(
@@ -173,6 +177,10 @@ function Import-Settings {
     if ($null -ne $j.LogEnabled)       { $s.LogEnabled = [bool]$j.LogEnabled }
     if ($null -ne $j.ShowRssi)         { $s.ShowRssi = [bool]$j.ShowRssi }
     if ($null -ne $j.AirScan)          { $s.AirScan = [bool]$j.AirScan }
+    if ($j.SurveyMetric -is [string] -and @('conn', 'best', 'count', 'util', 'ping', 'loss', 'rx', 'tx') -contains $j.SurveyMetric) { $s.SurveyMetric = $j.SurveyMetric }
+    if ($j.SurveyColors -is [string] -and @('safe', 'classic') -contains $j.SurveyColors) { $s.SurveyColors = $j.SurveyColors }
+    if ($null -ne $j.SurveyCaptureSec) { $s.SurveyCaptureSec = Limit-Value $j.SurveyCaptureSec 1 30 $s.SurveyCaptureSec }
+    if ($null -ne $j.SurveyScan)       { $s.SurveyScan = [bool]$j.SurveyScan }
     if ($j.LogFolder -is [string] -and $j.LogFolder.Trim()) { $s.LogFolder = $j.LogFolder.Trim() }
     if ($j.LogName -is [string] -and $j.LogName.Trim())     { $s.LogName = $j.LogName.Trim() }
 
@@ -582,8 +590,9 @@ $script:SpecScanNext = [datetime]::MinValue   # next automatic scan request whil
 $script:SpecBurst = 0 # extra quick refreshes left after pressing Scan now
 $script:SpecBandOn = @{ '2.4 GHz' = $true; '5 GHz' = $true; '6 GHz' = $true }   # which band charts are shown
 $script:SpecFilter = ''          # text filter for the Spectrum table and charts (see Test-SpecFilter)
-$script:SpecColKeys = @('Connected', 'Ssid', 'Bssid', 'BandNum', 'Channel', 'Width', 'Dbm', 'SignalPct', 'Util', 'Stations', 'Radio', 'Auth')
-$script:SpecColBase = @('●', 'SSID', 'BSSID', 'Band', 'Channel', 'Width', 'Signal (dBm)', 'Signal %', 'Util %', 'Clients', 'Radio', 'Security')
+$script:ApNames = @{}   # bssid (lower-case) -> AP name read from its beacons (last known)
+$script:SpecColKeys = @('Connected', 'Ssid', 'ApName', 'Bssid', 'BandNum', 'Channel', 'Width', 'Dbm', 'SignalPct', 'Util', 'Stations', 'Radio', 'Auth')
+$script:SpecColBase = @('●', 'SSID', 'AP name', 'BSSID', 'Band', 'Channel', 'Width', 'Signal (dBm)', 'Signal %', 'Util %', 'Clients', 'Radio', 'Security')
 
 # Frequency axes in MHz. Every AP is drawn 20 MHz wide (netsh does not report channel width).
 $script:SpecBands = @(
@@ -753,11 +762,24 @@ function Set-LiveSignal {
     if ($null -ne $r) { $State.EstDbm = $r; $State.DbmReal = $true }
 }
 
+function Get-AsciiName {
+    # Printable-ASCII text from bytes (stops at the first NUL); '' when it does not look like a name
+    param([byte[]]$Bytes, [int]$Start, [int]$Count)
+    $sb = New-Object System.Text.StringBuilder
+    for ($i = $Start; $i -lt ($Start + $Count) -and $i -lt $Bytes.Length; $i++) {
+        $b = [int]$Bytes[$i]
+        if ($b -eq 0) { break }
+        if ($b -lt 32 -or $b -gt 126) { return '' }
+        [void]$sb.Append([char]$b)
+    }
+    $sb.ToString().Trim()
+}
+
 function Get-IeInfo {
     # Decode channel width / centre frequency / BSS Load from an AP's raw information elements.
     param([byte[]]$Ie, [double]$FreqMHz)
     $best = @{ W = 20; C = $FreqMHz }
-    $util = $null; $sta = $null
+    $util = $null; $sta = $null; $apName = ''
     $apply = { param($w, $c) if ($w -gt $best.W) { $best.W = $w; $best.C = $c } }
     # VHT Operation info: width field, centre-frequency segment 0 and 1 (5 GHz channel numbers)
     $vht = {
@@ -778,6 +800,21 @@ function Get-IeInfo {
             # BSS Load: station count (2 bytes), channel utilization (0-255)
             $sta = [int]$Ie[$d] + 256 * [int]$Ie[$d + 1]
             $util = [int][math]::Round([int]$Ie[$d + 2] * 100.0 / 255.0)
+        }
+        elseif ($id -eq 221 -and $len -ge 6 -and -not $apName) {
+            # Vendor-specific: some vendors advertise the AP's configured name in its beacons
+            if ([int]$Ie[$d] -eq 0x00 -and [int]$Ie[$d + 1] -eq 0x40 -and [int]$Ie[$d + 2] -eq 0x96 -and [int]$Ie[$d + 3] -eq 0x85 -and $len -ge 30) {
+                # Cisco CCX "device name": 10 unknown bytes, then a 16-byte NUL-padded name
+                $apName = Get-AsciiName $Ie ($d + 14) 16
+            }
+            elseif ([int]$Ie[$d] -eq 0x5c -and [int]$Ie[$d + 1] -eq 0x5b -and [int]$Ie[$d + 2] -eq 0x35 -and [int]$Ie[$d + 3] -eq 0x01) {
+                # Juniper Mist: the AP name as plain text after the OUI and type
+                $apName = Get-AsciiName $Ie ($d + 4) ($len - 4)
+            }
+            elseif ([int]$Ie[$d] -eq 0x00 -and [int]$Ie[$d + 1] -eq 0x0b -and [int]$Ie[$d + 2] -eq 0x86 -and [int]$Ie[$d + 3] -eq 0x01 -and [int]$Ie[$d + 4] -eq 0x03) {
+                # Aruba: subtype 3 carries the AP name as text
+                $apName = Get-AsciiName $Ie ($d + 5) ($len - 5)
+            }
         }
         elseif ($id -eq 61 -and $len -ge 2) {
             # HT Operation: 40 MHz when the width bit is set and a secondary channel exists
@@ -803,7 +840,7 @@ function Get-IeInfo {
         }
         $pos = $d + $len
     }
-    [pscustomobject]@{ Width = [int]$best.W; Center = [double]$best.C; Util = $util; Stations = $sta; Rssi = $null; Primary = $FreqMHz }
+    [pscustomobject]@{ Width = [int]$best.W; Center = [double]$best.C; Util = $util; Stations = $sta; Rssi = $null; Primary = $FreqMHz; ApName = $apName }
 }
 
 function Get-BssEnrichment {
@@ -848,6 +885,7 @@ function Get-BssEnrichment {
                     if ($ieSize -gt 0) { $mar::Copy([System.IntPtr]($eb + $ieOff), $ie, 0, $ieSize) }
                     $info = Get-IeInfo $ie $freq
                     if ($rssi -lt 0 -and $rssi -gt -120) { $info.Rssi = $rssi }
+                    if ($info.ApName) { $script:ApNames[$bssid] = $info.ApName }
                     # SSID (length + up to 32 bytes at offset 0) and link quality (0-100) let us list APs that netsh left out
                     $sl = $mar::ReadInt32($ep, 0)
                     $ssidTxt = ''
@@ -976,13 +1014,15 @@ function New-Card {
 function Show-Page {
     param([string]$Name)
     $ui = $script:ui
-    foreach ($k in 'Live', 'Spectrum', 'Airtime', 'Roam', 'Targets', 'Settings') {
+    if ($Name -ne 'Survey' -and $script:SvMax) { Set-SurveyMaximized $false }
+    foreach ($k in 'Live', 'Spectrum', 'Survey', 'Airtime', 'Roam', 'Targets', 'Settings') {
         $ui.Pages[$k].Visible = ($k -eq $Name)
         $ui.Nav[$k].BackColor = $(if ($k -eq $Name) { $script:C.Panel2 } else { $script:C.Bg })
         $ui.Nav[$k].ForeColor = $(if ($k -eq $Name) { $script:C.Accent } else { $script:C.Muted })
     }
     $script:GraphDirty = $true
     if ($Name -eq 'Spectrum') { $script:SpectrumNext = [datetime]::MinValue }   # refresh as soon as the page is shown
+    if ($Name -eq 'Survey') { $script:SvHeatDirty = $true; $ui.SvMap.Invalidate() }   # settings (colours, thresholds) may have changed
 }
 
 function Build-UI {
@@ -1073,17 +1113,18 @@ function Build-UI {
 
     # ---- Nav ----
     $nav = New-Ctl FlowLayoutPanel @{ Dock = 'Top'; Height = 38; BackColor = $C.Bg; Padding = (New-Pad 8 4 8 0) }
-    foreach ($n in @(@('Live', 'Live graph'), @('Airtime', 'Airtime'), @('Spectrum', 'Spectrum'), @('Roam', 'Roaming log'), @('Targets', 'Ping targets'), @('Settings', 'Settings'))) {
+    foreach ($n in @(@('Live', 'Live graph'), @('Airtime', 'Airtime'), @('Spectrum', 'Spectrum'), @('Survey', 'Survey'), @('Roam', 'Roaming log'), @('Targets', 'Ping targets'), @('Settings', 'Settings'))) {
         $b = New-Ctl Button @{ Text = $n[1]; Width = 120; Height = 32; FlatStyle = 'Flat'; Cursor = 'Hand'; Font = $script:Fonts.Bold; BackColor = $C.Bg; ForeColor = $C.Muted; Tag = $n[0]; UseVisualStyleBackColor = $false }
         $b.FlatAppearance.BorderSize = 0
         $b.Add_Click({ param($s, $e) Show-Page $s.Tag })
         $nav.Controls.Add($b)
         $ui.Nav[$n[0]] = $b
     }
+    $ui.Chrome = @($hdr, $cards, $cards2, $nav)   # hidden by the Survey page's "Maximize map"
 
     # ---- Pages ----
     $content = New-Ctl Panel @{ Dock = 'Fill'; BackColor = $C.Bg; Padding = (New-Pad 12 4 12 12) }
-    foreach ($k in 'Live', 'Spectrum', 'Airtime', 'Roam', 'Targets', 'Settings') {
+    foreach ($k in 'Live', 'Spectrum', 'Survey', 'Airtime', 'Roam', 'Targets', 'Settings') {
         $pg = New-Ctl Panel @{ Dock = 'Fill'; BackColor = $C.Panel; Visible = $false }
         $ui.Pages[$k] = $pg
         $content.Controls.Add($pg)
@@ -1207,7 +1248,7 @@ function Build-UI {
 
     $ui.SpecList = New-Ctl ListView @{ Dock = 'Bottom'; Height = 170 }
     Set-DarkListView $ui.SpecList
-    $specW = @(28, 170, 130, 60, 65, 75, 90, 75, 60, 60, 85, 130)
+    $specW = @(28, 170, 120, 130, 60, 65, 75, 90, 75, 60, 60, 85, 130)
     for ($ci = 0; $ci -lt $script:SpecColBase.Count; $ci++) { [void]$ui.SpecList.Columns.Add($script:SpecColBase[$ci], $specW[$ci]) }
     $ui.SpecList.Add_ColumnClick({
             param($s, $e)
@@ -1236,8 +1277,10 @@ function Build-UI {
     $specSplit = New-Ctl Splitter @{ Dock = 'Bottom'; Height = 6; BackColor = $C.Border; MinExtra = 150; MinSize = 60 }
     $ui.Pages.Spectrum.Controls.AddRange(@($spec, $swarn, $stool, $specSplit, $ui.SpecList))
 
+    Build-SurveyPage $ui.Pages.Survey
+
     # Airtime page: channel utilization and client count of the connected AP over time
-    $air = New-Ctl Panel @{ Dock = 'Fill'; BackColor = $C.Bg }
+    $air =New-Ctl Panel @{ Dock = 'Fill'; BackColor = $C.Bg }
     [System.Windows.Forms.Control].GetProperty('DoubleBuffered', [System.Reflection.BindingFlags]'Instance,NonPublic').SetValue($air, $true)
     $ui.AirGraph = $air
     $air.Add_Paint({ param($s, $e) try { Draw-Airtime $e.Graphics $s.ClientSize.Width $s.ClientSize.Height } catch { Set-StatusText "Airtime error: $($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))" $true } })
@@ -1494,6 +1537,9 @@ function Build-UI {
             $script:ui.Graph.Invalidate()
         })
     $f.Add_FormClosing({
+            param($s, $e)
+            try { if (-not (Confirm-SurveyDiscard 'before closing')) { $e.Cancel = $true; return } } catch { }
+            $script:SvTimer.Stop()
             $script:WlanTimer.Stop(); $script:PingTimer.Stop(); $script:KeyTimer.Stop(); $script:SpecTimer.Stop()
             $script:S.WindowWidth = [math]::Max(900, $script:ui.Form.ClientSize.Width)
             $script:S.WindowHeight = [math]::Max(620, $script:ui.Form.ClientSize.Height)
@@ -1645,7 +1691,8 @@ function Update-WlanCore {
 
     if ($st.Connected) {
         Set-Pill '● Connected' $C.Good
-        Set-Card $ui.CardNet $st.Ssid $st.Bssid
+        $apn = $script:ApNames["$($st.Bssid)".ToLowerInvariant()]
+        Set-Card $ui.CardNet $st.Ssid ((@($st.Bssid, $apn) | Where-Object { $_ }) -join '  ·  ')
         $band = @($st.Band, $st.RadioType) | Where-Object { $_ }
         Set-Card $ui.CardChan "Ch $($st.Channel)" ($band -join '  ·  ')
         Update-ThresholdCards
@@ -1749,6 +1796,7 @@ function Update-Spectrum {
             foreach ($ap in $list) {
                 $inf = $en.Map[$ap.Bssid]
                 if (-not $inf) { continue }
+                $ap | Add-Member -NotePropertyName ApName -NotePropertyValue ([string]$inf.ApName) -Force
                 # The driver's real frequency is authoritative for the band (channel numbers repeat across bands)
                 if ($inf.Primary -gt 1000) {
                     $nb = $(if ($inf.Primary -ge 5925) { 6.0 } elseif ($inf.Primary -ge 4900) { 5.0 } else { 2.4 })
@@ -1795,6 +1843,7 @@ function Update-Spectrum {
                         Width     = $inf.Width
                         Util      = $inf.Util
                         Stations  = $inf.Stations
+                        ApName    = [string]$inf.ApName
                     })
                 $added++
             }
@@ -1806,6 +1855,7 @@ function Update-Spectrum {
     $fresh = @{}
     foreach ($ap in $list) {
         $ap | Add-Member -NotePropertyName AgeSec -NotePropertyValue 0 -Force
+        if ($null -eq $ap.PSObject.Properties['ApName']) { $ap | Add-Member -NotePropertyName ApName -NotePropertyValue ([string]$script:ApNames[$ap.Bssid]) -Force }
         $fresh[$ap.Bssid] = $true
         $script:SpecSeen[$ap.Bssid] = @{ Ap = $ap; Seen = $nowT }
     }
@@ -1837,16 +1887,17 @@ function Update-Spectrum {
 
 function Test-SpecFilter {
     # True when the AP matches every term of the filter box (blank filter matches everything)
-    param($Ap)
-    $f = "$($script:SpecFilter)".Trim()
+    param($Ap, [string]$Filter = $script:SpecFilter)   # the Survey page passes its own filter text
+    $f = "$Filter".Trim()
     if (-not $f) { return $true }
     foreach ($term in ($f -split '\s+')) {
         if (-not $term) { continue }
-        if ($term -match '^(ssid|bssid|band|ch|channel|width|radio|auth|dbm):(.*)$') {
+        if ($term -match '^(ssid|ap|name|bssid|band|ch|channel|width|radio|auth|dbm):(.*)$') {
             $field = $Matches[1]; $val = $Matches[2]
             if (-not $val) { continue }
             switch ($field) {
                 'ssid'    { if ("$($Ap.Ssid)" -notlike "*$val*") { return $false } }
+                { $_ -in 'ap', 'name' } { if ("$($Ap.ApName)" -notlike "*$val*") { return $false } }
                 'bssid'   { if ("$($Ap.Bssid)" -notlike "*$val*") { return $false } }
                 'band'    { if ("$($Ap.BandText)" -notlike "*$val*") { return $false } }
                 { $_ -in 'ch', 'channel' } { if ("$($Ap.Channel)" -ne $val) { return $false } }
@@ -1863,7 +1914,7 @@ function Test-SpecFilter {
             }
             continue
         }
-        $hay = "$($Ap.Ssid) $($Ap.Bssid) $($Ap.BandText) ch$($Ap.Channel) $($Ap.Channel) $($Ap.Width) $($Ap.Radio) $($Ap.Auth)"
+        $hay = "$($Ap.Ssid) $($Ap.ApName) $($Ap.Bssid) $($Ap.BandText) ch$($Ap.Channel) $($Ap.Channel) $($Ap.Width) $($Ap.Radio) $($Ap.Auth)"
         if ($hay -notlike "*$term*") { return $false }
     }
     return $true
@@ -1878,7 +1929,7 @@ function Update-SpectrumTable {
         if ($script:SpecBandOn.ContainsKey($a.BandText) -and -not $script:SpecBandOn[$a.BandText]) { continue }   # band hidden by its checkbox
         if (-not (Test-SpecFilter $a)) { continue }
         [pscustomobject]@{
-            Connected = ($a.Bssid -eq $conn); Ssid = $a.Ssid; Bssid = $a.Bssid; BandNum = $a.BandNum; BandText = $a.BandText
+            Connected = ($a.Bssid -eq $conn); Ssid = $a.Ssid; ApName = $a.ApName; Bssid = $a.Bssid; BandNum = $a.BandNum; BandText = $a.BandText
             Channel = $a.Channel; Dbm = $a.Dbm; SignalPct = $a.SignalPct; Radio = $a.Radio; Auth = $a.Auth
             Width = $a.Width; Util = $a.Util; Stations = $a.Stations; AgeSec = [int]$a.AgeSec
         }
@@ -1897,7 +1948,7 @@ function Update-SpectrumTable {
             $uTxt = $(if ($null -ne $r.Util) { "$($r.Util)%" } else { '–' })
             $cTxt = $(if ($null -ne $r.Stations) { "$($r.Stations)" } else { '–' })
             $ssidTxt = $(if ($r.AgeSec -gt 0) { "$($r.Ssid)  (last heard $($r.AgeSec)s ago)" } else { $r.Ssid })
-            foreach ($txt in @($ssidTxt, $r.Bssid, $r.BandText, "$($r.Channel)", $wTxt, "$($r.Dbm) dBm", "$($r.SignalPct)%", $uTxt, $cTxt, $r.Radio, $r.Auth)) { [void]$it.SubItems.Add($txt) }
+            foreach ($txt in @($ssidTxt, $r.ApName, $r.Bssid, $r.BandText, "$($r.Channel)", $wTxt, "$($r.Dbm) dBm", "$($r.SignalPct)%", $uTxt, $cTxt, $r.Radio, $r.Auth)) { [void]$it.SubItems.Add($txt) }
             $it.Tag = $r.Bssid
             $it.ForeColor = $(if ($r.Connected) { $C.Accent } elseif ($r.AgeSec -gt 0) { $C.Muted } else { $C.Text })
             [void]$lv.Items.Add($it)
@@ -2083,7 +2134,8 @@ function Draw-Spectrum {
             $dbm = [math]::Max($dbmFloor, [math]::Min($dbmCeil, [double]$ap.Dbm))
             $ytop = $bottom - (($dbm - $dbmFloor) / $span) * $ph
             $font = $(if ($isConn -or $isSel) { $fn.Bold } else { $fn.Small })
-            $sz = $g.MeasureString($ap.Ssid, $font)
+            $lbl = $(if ($ap.ApName) { "$($ap.Ssid) · $($ap.ApName)" } else { $ap.Ssid })
+            $sz = $g.MeasureString($lbl, $font)
             $cf = $(if ($ap.Center) { [double]$ap.Center } else { [double]$ap.Freq })
             $xx = $ml + (($cf - $fmin) / $frng) * $pw
             $rx = $xx - $sz.Width / 2
@@ -2096,7 +2148,7 @@ function Draw-Spectrum {
             foreach ($pr in $placed) { if ($pr.IntersectsWith($rect)) { $hit = $true; break } }
             if ($hit) { continue }
             $placed.Add($rect)
-            $g.DrawString($ap.Ssid, $font, $(if ($isDim) { $gd.Muted } else { $gd.Text }), [single]$rx, [single]$ry)
+            $g.DrawString($lbl, $font, $(if ($isDim) { $gd.Muted } else { $gd.Text }), [single]$rx, [single]$ry)
         }
     }
 
@@ -2105,7 +2157,8 @@ function Draw-Spectrum {
     # Hover readout for the AP under the cursor
     if ($tip -and $hov) {
         $wTxt = $(if ($tip.Width) { "$($tip.Width) MHz wide" } else { 'width n/a' })
-        $lines = @($tip.Ssid, "BSSID  $($tip.Bssid)", ("Ch {0}  ·  {1}  ·  {2}" -f $tip.Channel, $tip.BandText, $wTxt), ("Signal {0} dBm  ({1}%)" -f $tip.Dbm, $tip.SignalPct))
+        $lines = @($tip.Ssid, $(if ($tip.ApName) { "AP  $($tip.ApName)" }), "BSSID  $($tip.Bssid)", ("Ch {0}  ·  {1}  ·  {2}" -f $tip.Channel, $tip.BandText, $wTxt), ("Signal {0} dBm  ({1}%)" -f $tip.Dbm, $tip.SignalPct))
+        $lines = @($lines | Where-Object { $_ })
         if ($null -ne $tip.Util) {
             $uTxt = "Utilization $($tip.Util)%"
             if ($null -ne $tip.Stations) { $uTxt += "  ·  $($tip.Stations) clients" }
@@ -2586,6 +2639,1207 @@ function Draw-Airtime {
         $yy = $by + 4
         foreach ($ln in $lines) { $g.DrawString($ln, $fn.Body, $gd.Text, [single]($bx + 6), [single]$yy); $yy += $g.MeasureString($ln, $fn.Body).Height }
     }
+}
+
+# --------------------------------------------------------------------------------------
+# Survey page: load a floor plan, click to measure, view the results as a heat map
+# --------------------------------------------------------------------------------------
+$script:SvFilter = ''            # AP filter for the 'strongest AP' / 'APs heard' metrics (same syntax as the Spectrum filter)
+$script:SvMode = 'sample'        # 'sample': a click measures.  'scale': a click marks one end of a known distance.
+$script:SvScalePts = New-Object System.Collections.Generic.List[object]
+$script:SvCap = $null            # the measurement in progress (see Start-SurveyCapture)
+$script:SvSel = -1               # selected point (index into Sv.Points)
+$script:SvHover = $null          # mouse position over the map
+$script:SvLay = $null            # where the floor plan was drawn on the last paint (panel coordinates)
+$script:SvHeat = $null           # cached heat-map bitmap
+$script:SvVals = @()             # value of the current metric for each point ($null = no value)
+$script:SvHeatDirty = $true
+$script:SvBase = $null           # floor plan pre-scaled to the panel, so repainting while the mouse moves stays cheap
+$script:SvGdi = $null
+$script:SvMax = $false           # map maximized (header, cards, tabs and tables hidden)
+$script:SvApCache = $null        # estimated AP positions (see Get-SurveyApPlot)
+$script:SvRebuilding = $false
+$script:SvLutCache = @{}
+$script:SvMaxPoints = 5000
+# Colour ramps, worst to best. 'safe' is colour-blind friendly (viridis); 'classic' is red to green.
+$script:SvRamps = @{
+    safe    = @('#440154', '#3B528B', '#21908C', '#5DC863', '#FDE725')
+    classic = @('#B91C1C', '#F97316', '#FACC15', '#84CC16', '#16A34A')
+}
+
+function New-SurveyState {
+    @{
+        Bmp          = $null    # floor plan (System.Drawing.Bitmap, longest side capped at 4000 px)
+        ImagePath    = ''
+        Path         = ''       # survey file; once set, every new point is saved to it automatically
+        Unit         = 'ft'
+        UnitPerWidth = $null    # real-world width of the whole floor plan in Unit ($null = scale not set)
+        ReachFrac    = 0.12     # how far a measurement influences the map, as a fraction of the plan width
+        Points       = (New-Object System.Collections.Generic.List[object])
+        Dirty        = $false
+    }
+}
+$script:Sv = New-SurveyState
+
+function Get-SurveyMetrics {
+    $thr = $(if ($script:S) { [int]$script:S.SignalThreshold } else { -65 })
+    $lat = $(if ($script:S) { [int]$script:S.LatencyThreshold } else { 100 })
+    # Up = higher values are better (decides which end of the colour ramp a value gets)
+    @(
+        @{ Key = 'conn';  Label = 'Signal: connected AP (dBm)';                        Unit = 'dBm';  Lo = -90; Hi = -50; Up = $true;  Dec = 0 }
+        @{ Key = 'best';  Label = 'Signal: strongest AP matching the filter (dBm)';    Unit = 'dBm';  Lo = -90; Hi = -50; Up = $true;  Dec = 0 }
+        @{ Key = 'count'; Label = "APs heard at or above $thr dBm (matching the filter)"; Unit = 'APs'; Lo = 0;   Hi = 4;   Up = $true;  Dec = 0 }
+        @{ Key = 'util';  Label = 'Channel utilization of the connected AP (%)';       Unit = '%';    Lo = 0;   Hi = 80;  Up = $false; Dec = 0 }
+        @{ Key = 'ping';  Label = 'Ping latency (ms)';                                 Unit = 'ms';   Lo = 0;   Hi = $lat; Up = $false; Dec = 1 }
+        @{ Key = 'loss';  Label = 'Ping loss (%)';                                     Unit = '%';    Lo = 0;   Hi = 10;  Up = $false; Dec = 1 }
+        @{ Key = 'rx';    Label = 'Receive rate (Mbps)';                               Unit = 'Mbps'; Lo = 0;   Hi = 600; Up = $true;  Dec = 0 }
+        @{ Key = 'tx';    Label = 'Transmit rate (Mbps)';                              Unit = 'Mbps'; Lo = 0;   Hi = 600; Up = $true;  Dec = 0 }
+    )
+}
+
+function Get-SurveyMetricDef {
+    param([string]$Key)
+    $all = @(Get-SurveyMetrics)
+    $d = $all | Where-Object { $_.Key -eq $Key } | Select-Object -First 1
+    if (-not $d) { $d = $all[0] }
+    if ($d.Key -eq 'rx' -or $d.Key -eq 'tx') {   # link rates have no natural limit: scale to what was measured
+        $prop = $(if ($d.Key -eq 'rx') { 'RxMbps' } else { 'TxMbps' })
+        $mx = 100.0
+        foreach ($p in $script:Sv.Points) { $v = $p.$prop; if ($null -ne $v -and $v -gt $mx) { $mx = [double]$v } }
+        $d.Hi = [math]::Ceiling($mx / 50.0) * 50
+    }
+    $d
+}
+
+function Get-SurveyValue {
+    # The value of one metric at one measured point, or $null when the point has none.
+    param($Pt, [string]$Key, [string]$Filter = '')
+    switch ($Key) {
+        'conn'  { return $Pt.Dbm }
+        'util'  { return $Pt.Util }
+        'ping'  { return $Pt.PingMs }
+        'loss'  { return $Pt.LossPc }
+        'rx'    { return $Pt.RxMbps }
+        'tx'    { return $Pt.TxMbps }
+        'best' {
+            $best = $null
+            foreach ($a in @($Pt.Aps)) {
+                if ($null -eq $a.Dbm -or -not (Test-SpecFilter $a $Filter)) { continue }
+                if ($null -eq $best -or $a.Dbm -gt $best) { $best = $a.Dbm }
+            }
+            return $best
+        }
+        'count' {
+            if (@($Pt.Aps).Count -eq 0) { return $null }   # no scan data for this point
+            $thr = $(if ($script:S) { [int]$script:S.SignalThreshold } else { -65 })
+            $n = 0
+            foreach ($a in @($Pt.Aps)) { if ($null -ne $a.Dbm -and $a.Dbm -ge $thr -and (Test-SpecFilter $a $Filter)) { $n++ } }
+            return $n
+        }
+    }
+    $null
+}
+
+function Get-SurveyGoodness {
+    # 0 (worst) .. 1 (best) for a value of the metric
+    param($Def, [double]$V)
+    $t = ($V - $Def.Lo) / ($Def.Hi - $Def.Lo)
+    $t = [math]::Min(1.0, [math]::Max(0.0, $t))
+    if (-not $Def.Up) { $t = 1.0 - $t }
+    $t
+}
+
+function Get-SurveyLut {
+    # 256-entry ARGB lookup table for a colour scheme
+    param([string]$Scheme)
+    if ($script:SvLutCache.ContainsKey($Scheme)) { return , $script:SvLutCache[$Scheme] }
+    $stops = $script:SvRamps[$Scheme]
+    if (-not $stops) { $stops = $script:SvRamps['safe'] }
+    $cols = @($stops | ForEach-Object { Get-Color $_ })
+    $lut = New-Object 'int[]' 256
+    for ($i = 0; $i -lt 256; $i++) {
+        $pos = $i / 255.0 * ($cols.Count - 1)
+        $k = [math]::Min($cols.Count - 2, [int][math]::Floor($pos))
+        $f = $pos - $k
+        $a = $cols[$k]; $b = $cols[$k + 1]
+        $lut[$i] = [System.Drawing.Color]::FromArgb(255, [int][math]::Round($a.R + ($b.R - $a.R) * $f), [int][math]::Round($a.G + ($b.G - $a.G) * $f), [int][math]::Round($a.B + ($b.B - $a.B) * $f)).ToArgb()
+    }
+    $script:SvLutCache[$Scheme] = $lut
+    , $lut
+}
+
+function Get-SurveyColor {
+    param([double]$Goodness)
+    $lut = Get-SurveyLut $script:S.SurveyColors
+    [System.Drawing.Color]::FromArgb($lut[[int][math]::Round([math]::Min(1.0, [math]::Max(0.0, $Goodness)) * 255)])
+}
+
+function Format-SurveyNumber {
+    param($V, [int]$Dec = 0)
+    if ($null -eq $V) { return '–' }
+    ([double]$V).ToString($(if ($Dec -eq 0) { '0' } else { '0.#' }), $script:Inv)
+}
+
+function ConvertFrom-FreqMHz {
+    # Band label and channel number for a centre frequency (same rules as the Spectrum page)
+    param([double]$F)
+    if ($F -ge 5925) { return @{ Band = '6 GHz'; Channel = [int][math]::Round(($F - 5950.0) / 5) } }
+    if ($F -ge 4900) { return @{ Band = '5 GHz'; Channel = [int][math]::Round(($F - 5000.0) / 5) } }
+    if ($F -eq 2484) { return @{ Band = '2.4 GHz'; Channel = 14 } }
+    @{ Band = '2.4 GHz'; Channel = [int][math]::Round(($F - 2407.0) / 5) }
+}
+
+# The heat-map maths runs in C#: it visits every cell of a ~200x150 grid for every measured point, which is
+# far too slow as a PowerShell loop. Compiled the first time it is needed.
+function Initialize-SurveyHeatType {
+    if ('WlanMon.SurveyHeat' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+namespace WlanMon {
+    public static class SurveyHeat {
+        // xs/ys: measured positions (image pixels); ts: 0..1 goodness of each. Returns premultiplied ARGB pixels (gw x gh),
+        // each cell holding the local-weighted average of the nearby measurements, fading out beyond half the reach.
+        public static int[] Render(double[] xs, double[] ys, double[] ts, int gw, int gh, double cell, double reach, int alphaMax, int[] lut) {
+            int n = xs.Length;
+            int[] px = new int[gw * gh];
+            double r2 = reach * reach;
+            for (int j = 0; j < gh; j++) {
+                double cy = (j + 0.5) * cell;
+                for (int i = 0; i < gw; i++) {
+                    double cx = (i + 0.5) * cell;
+                    double sw = 0, sv = 0, dmin2 = double.MaxValue, ev = 0;
+                    bool exact = false;
+                    for (int k = 0; k < n; k++) {
+                        double dx = cx - xs[k], dy = cy - ys[k];
+                        double d2 = dx * dx + dy * dy;
+                        if (d2 < dmin2) dmin2 = d2;
+                        if (d2 >= r2) continue;
+                        if (d2 < 1e-6) { exact = true; ev = ts[k]; break; }
+                        double d = Math.Sqrt(d2);
+                        double w = (reach - d) / (reach * d);   // Shepard's local weights: smooth, and zero at the reach limit
+                        w *= w;
+                        sw += w; sv += w * ts[k];
+                    }
+                    if (!exact && sw <= 0) continue;
+                    double t = exact ? ev : sv / sw;
+                    double dmin = Math.Sqrt(dmin2);
+                    double conf = dmin <= 0.5 * reach ? 1.0 : Math.Max(0.0, (reach - dmin) / (0.5 * reach));
+                    int a = (int)Math.Round(alphaMax * conf);
+                    if (a <= 0) continue;
+                    int idx = (int)Math.Round(t * 255);
+                    if (idx < 0) idx = 0; if (idx > 255) idx = 255;
+                    int c = lut[idx];
+                    int r = ((c >> 16) & 255) * a / 255, g = ((c >> 8) & 255) * a / 255, b = (c & 255) * a / 255;
+                    px[j * gw + i] = (a << 24) | (r << 16) | (g << 8) | b;
+                }
+            }
+            return px;
+        }
+    }
+}
+'@
+}
+
+function Update-SurveyHeat {
+    # Recompute the per-point values and the heat bitmap (after a point, metric, filter, colour or reach change)
+    $script:SvHeatDirty = $false
+    $script:SvApCache = $null   # estimated AP positions depend on the points too
+    $sv = $script:Sv
+    $def = Get-SurveyMetricDef $script:S.SurveyMetric
+    $vals = New-Object 'object[]' $sv.Points.Count
+    $xs = New-Object System.Collections.Generic.List[double]; $ys = New-Object System.Collections.Generic.List[double]; $ts = New-Object System.Collections.Generic.List[double]
+    for ($i = 0; $i -lt $sv.Points.Count; $i++) {
+        $p = $sv.Points[$i]
+        $v = Get-SurveyValue $p $def.Key $script:SvFilter
+        $vals[$i] = $v
+        if ($null -eq $v -or -not $sv.Bmp) { continue }
+        $xs.Add($p.NX * $sv.Bmp.Width); $ys.Add($p.NY * $sv.Bmp.Height); $ts.Add((Get-SurveyGoodness $def ([double]$v)))
+    }
+    $script:SvVals = $vals
+    if ($script:SvHeat) { $script:SvHeat.Bmp.Dispose(); $script:SvHeat = $null }
+    if ($xs.Count -eq 0 -or -not $sv.Bmp) { return }
+    Initialize-SurveyHeatType
+    $iw = $sv.Bmp.Width; $ih = $sv.Bmp.Height
+    $cell = [math]::Max($iw, $ih) / 200.0
+    $gw = [int][math]::Ceiling($iw / $cell); $gh = [int][math]::Ceiling($ih / $cell)
+    $pix = [WlanMon.SurveyHeat]::Render($xs.ToArray(), $ys.ToArray(), $ts.ToArray(), $gw, $gh, $cell, ($sv.ReachFrac * $iw), 175, (Get-SurveyLut $script:S.SurveyColors))
+    $fmt = [System.Drawing.Imaging.PixelFormat]::Format32bppPArgb
+    $bmp = New-Object System.Drawing.Bitmap($gw, $gh, $fmt)
+    $bd = $bmp.LockBits((New-Object System.Drawing.Rectangle(0, 0, $gw, $gh)), [System.Drawing.Imaging.ImageLockMode]::WriteOnly, $fmt)
+    try { [System.Runtime.InteropServices.Marshal]::Copy($pix, 0, $bd.Scan0, $pix.Length) } finally { $bmp.UnlockBits($bd) }
+    $script:SvHeat = @{ Bmp = $bmp; Cell = $cell; GW = $gw; GH = $gh }
+}
+
+# ---- Survey files -------------------------------------------------------------------
+function Get-SurveyFolder { Join-Path $script:S.LogFolder 'Surveys' }
+
+function ConvertTo-SurveyNumber {
+    param($V)
+    if ($null -eq $V) { return $null }
+    $n = 0.0
+    if ([double]::TryParse(([string]$V), [System.Globalization.NumberStyles]::Float, $script:Inv, [ref]$n) -and -not [double]::IsNaN($n) -and -not [double]::IsInfinity($n)) { return $n }
+    $null
+}
+
+function Limit-Text { param($V, [int]$Max) $s = "$V"; if ($s.Length -gt $Max) { $s.Substring(0, $Max) } else { $s } }
+
+function Import-SurveyImage {
+    # Load a floor plan without keeping the file locked, flattened onto white, longest side capped at 4000 px
+    param([string]$Path)
+    $src = [System.Drawing.Image]::FromFile($Path)
+    try {
+        $s = [math]::Min(1.0, 4000.0 / [math]::Max($src.Width, $src.Height))
+        $nw = [int][math]::Max(1, [math]::Round($src.Width * $s)); $nh = [int][math]::Max(1, [math]::Round($src.Height * $s))
+        $bmp = New-Object System.Drawing.Bitmap($nw, $nh, [System.Drawing.Imaging.PixelFormat]::Format32bppPArgb)
+        $g = [System.Drawing.Graphics]::FromImage($bmp)
+        try {
+            $g.Clear([System.Drawing.Color]::White)
+            $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+            $g.DrawImage($src, 0, 0, $nw, $nh)
+        } finally { $g.Dispose() }
+        $bmp
+    } finally { $src.Dispose() }
+}
+
+function Save-Survey {
+    param([string]$Path)
+    $sv = $script:Sv
+    $dir = Split-Path -Parent $Path
+    if (-not (Test-Path -LiteralPath $dir)) { [void](New-Item -ItemType Directory -Path $dir -Force) }
+    # Keep a copy of the floor plan beside the survey so the pair can be moved or shared together
+    $imgName = ''
+    if ($sv.ImagePath -and (Test-Path -LiteralPath $sv.ImagePath)) {
+        $dest = Join-Path $dir ([IO.Path]::GetFileNameWithoutExtension($Path) + '.floorplan' + [IO.Path]::GetExtension($sv.ImagePath))
+        if ([IO.Path]::GetFullPath($sv.ImagePath) -ine [IO.Path]::GetFullPath($dest)) { Copy-Item -LiteralPath $sv.ImagePath -Destination $dest -Force }
+        $imgName = Split-Path -Leaf $dest
+        $sv.ImagePath = $dest
+    }
+    $pts = @(foreach ($p in $sv.Points) {
+            [ordered]@{
+                NX = $p.NX; NY = $p.NY; Time = ([datetime]$p.Time).ToString('o')
+                Ssid = $p.Ssid; Bssid = $p.Bssid; Channel = $p.Channel; Band = $p.Band
+                Dbm = $p.Dbm; RxMbps = $p.RxMbps; TxMbps = $p.TxMbps; Util = $p.Util; Stations = $p.Stations
+                PingMs = $p.PingMs; LossPc = $p.LossPc; Samples = $p.Samples; Note = $p.Note
+                Aps = @(foreach ($a in @($p.Aps)) { [ordered]@{ Bssid = $a.Bssid; Ssid = $a.Ssid; Dbm = $a.Dbm; BandText = $a.BandText; Channel = $a.Channel; Width = $a.Width; Util = $a.Util } })
+            }
+        })
+    $doc = [ordered]@{
+        Format = 'WLANMonSurvey'; Version = 1; App = $script:AppVersion; Saved = (Get-Date).ToString('o')
+        Image = $imgName; Unit = $sv.Unit; UnitPerWidth = $sv.UnitPerWidth; ReachFrac = $sv.ReachFrac
+        Points = $pts
+    }
+    ConvertTo-Json -InputObject $doc -Depth 6 -Compress | Set-Content -LiteralPath $Path -Encoding UTF8
+}
+
+function Read-SurveyFile {
+    # Parse a survey file. The content is treated as untrusted data: only known fields are read, each coerced and bounded.
+    param([string]$Path)
+    $j = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+    if ($j.Format -ne 'WLANMonSurvey') { throw 'This is not a WLANMon survey file.' }
+    $pts = New-Object System.Collections.Generic.List[object]
+    foreach ($p in @($j.Points)) {
+        if ($pts.Count -ge $script:SvMaxPoints) { break }
+        $nx = ConvertTo-SurveyNumber $p.NX; $ny = ConvertTo-SurveyNumber $p.NY
+        if ($null -eq $nx -or $null -eq $ny) { continue }
+        $aps = New-Object System.Collections.Generic.List[object]
+        foreach ($a in @($p.Aps)) {
+            if ($aps.Count -ge 500 -or -not $a) { continue }
+            $ad = ConvertTo-SurveyNumber $a.Dbm
+            if ($null -eq $ad) { continue }
+            $ac = ConvertTo-SurveyNumber $a.Channel; $aw = ConvertTo-SurveyNumber $a.Width; $au = ConvertTo-SurveyNumber $a.Util
+            $aps.Add([pscustomobject]@{
+                    Bssid = (Limit-Text $a.Bssid 24); Ssid = (Limit-Text $a.Ssid 64); Dbm = [int]$ad; BandText = (Limit-Text $a.BandText 10)
+                    Channel = $(if ($null -ne $ac) { [int]$ac } else { $null }); Width = $(if ($null -ne $aw) { [int]$aw } else { $null }); Util = $(if ($null -ne $au) { [int]$au } else { $null })
+                    Radio = ''; Auth = ''
+                })
+        }
+        $when = [datetime]::Now
+        [void][datetime]::TryParse([string]$p.Time, $script:Inv, [System.Globalization.DateTimeStyles]::RoundtripKind, [ref]$when)
+        $nums = @{}
+        foreach ($k in 'Dbm', 'RxMbps', 'TxMbps', 'Util', 'Stations', 'PingMs', 'LossPc', 'Samples', 'Channel') { $nums[$k] = ConvertTo-SurveyNumber $p.$k }
+        $pts.Add([pscustomobject]@{
+                NX = [math]::Min(1.0, [math]::Max(0.0, $nx)); NY = [math]::Min(1.0, [math]::Max(0.0, $ny)); Time = $when
+                Ssid = (Limit-Text $p.Ssid 64); Bssid = (Limit-Text $p.Bssid 24); Channel = $nums.Channel; Band = (Limit-Text $p.Band 10)
+                Dbm = $nums.Dbm; RxMbps = $nums.RxMbps; TxMbps = $nums.TxMbps; Util = $nums.Util; Stations = $nums.Stations
+                PingMs = $nums.PingMs; LossPc = $nums.LossPc; Samples = $nums.Samples; Note = (Limit-Text $p.Note 120); Aps = $aps.ToArray()
+            })
+    }
+    $upw = ConvertTo-SurveyNumber $j.UnitPerWidth
+    $reach = ConvertTo-SurveyNumber $j.ReachFrac
+    [pscustomobject]@{
+        Image        = [string]$j.Image
+        Unit         = $(if ($j.Unit -eq 'm') { 'm' } else { 'ft' })
+        UnitPerWidth = $(if ($null -ne $upw -and $upw -gt 0) { $upw } else { $null })
+        ReachFrac    = $(if ($null -ne $reach) { [math]::Min(1.0, [math]::Max(0.01, $reach)) } else { 0.12 })
+        Points       = $pts
+    }
+}
+
+# ---- Measuring ----------------------------------------------------------------------
+function Set-SurveyInfo {
+    param([string]$Text, [bool]$IsWarn = $false)
+    $script:ui.SvInfo.Text = $Text
+    $script:ui.SvInfo.ForeColor = $(if ($IsWarn) { $script:C.Warn } else { $script:C.Muted })
+}
+
+function Start-SurveyCapture {
+    param([double]$NX, [double]$NY)
+    if ($script:SvCap) { Set-SurveyInfo 'Still measuring the previous point…' $true; return }
+    if ($script:Sv.Points.Count -ge $script:SvMaxPoints) { Set-SurveyInfo "A survey holds at most $($script:SvMaxPoints) points." $true; return }
+    if (-not $script:Running) { Set-SurveyInfo 'Monitoring is stopped. Press Start (top left), then click the map again.' $true; return }
+    if (-not ($script:Wlan -and $script:Wlan.Connected)) { Set-SurveyInfo 'Not connected to Wi-Fi. Connect to the network you are surveying, then click again.' $true; return }
+    $secs = [int]$script:S.SurveyCaptureSec
+    $cap = @{ NX = $NX; NY = $NY; Start = [datetime]::Now; Secs = $secs; End = [datetime]::Now.AddSeconds($secs); Rssi = (New-Object System.Collections.Generic.List[int]); Bssid0 = "$($script:Wlan.Bssid)"; ScanMsg = '' }
+    if ($script:S.SurveyScan) { $cap.ScanMsg = Invoke-WlanScan }   # ask the driver for fresh neighbour data; results land in a few seconds
+    $script:SvCap = $cap
+    Set-SurveyInfo "Measuring… $secs s. Stay where you are." $false
+    $script:SvTimer.Start()
+    $script:ui.SvMap.Invalidate()
+}
+
+function Invoke-SurveyTick {
+    $cap = $script:SvCap
+    if (-not $cap) { $script:SvTimer.Stop(); return }
+    $r = Get-LiveRssi $script:CurrentGuid
+    if ($null -ne $r) { $cap.Rssi.Add($r) }
+    $left = ($cap.End - [datetime]::Now).TotalSeconds
+    if ($left -gt 0) {
+        Set-SurveyInfo ("Measuring… {0:0} s. Stay where you are." -f [math]::Ceiling($left)) $false
+        $script:ui.SvMap.Invalidate()
+        return
+    }
+    $script:SvTimer.Stop()
+    try { Complete-SurveyCapture } catch { Set-SurveyInfo "Measurement failed: $($_.Exception.Message)" $true }
+    finally { $script:SvCap = $null; $script:ui.SvMap.Invalidate() }
+}
+
+function Complete-SurveyCapture {
+    $cap = $script:SvCap; $w = $script:Wlan; $sv = $script:Sv
+    $dbm = $null
+    if ($cap.Rssi.Count -gt 0) { $dbm = [math]::Round(($cap.Rssi | Measure-Object -Average).Average, 1) }
+    elseif ($w -and $null -ne $w.EstDbm) { $dbm = [double]$w.EstDbm }
+
+    # Everything the driver currently knows about the neighbourhood
+    $en = Get-BssEnrichment
+    $aps = New-Object System.Collections.Generic.List[object]
+    foreach ($kv in $en.Map.GetEnumerator()) {
+        $inf = $kv.Value
+        if (-not ($inf.Primary -gt 1000)) { continue }
+        $fi = ConvertFrom-FreqMHz ([double]$inf.Primary)
+        $d = $(if ($null -ne $inf.Rssi) { [int]$inf.Rssi } else { [int][math]::Round([int]$inf.Quality / 2 - 100) })
+        $aps.Add([pscustomobject]@{
+                Bssid = $kv.Key; Ssid = $(if ($inf.Ssid) { Limit-Text $inf.Ssid 64 } else { '(hidden)' }); Dbm = $d
+                BandText = $fi.Band; Channel = $fi.Channel; Width = $inf.Width; Util = $inf.Util; Radio = ''; Auth = ''
+            })
+    }
+    $connKey = "$($w.Bssid)".ToLowerInvariant()
+    $cinf = $(if ($connKey -and $en.Map.ContainsKey($connKey)) { $en.Map[$connKey] } else { $null })
+
+    # Ping results over the measuring window
+    $pings = New-Object System.Collections.Generic.List[double]; $losses = New-Object System.Collections.Generic.List[double]
+    foreach ($t in $script:Targets) {
+        if (-not $t.Enabled) { continue }
+        $st = Get-TargetStats $t $cap.Start
+        if ($null -ne $st.Avg) { $pings.Add($st.Avg) }
+        if ($null -ne $st.LossPc) { $losses.Add($st.LossPc) }
+    }
+    $note = ''
+    if ($cap.Bssid0 -and $w.Bssid -and ($cap.Bssid0 -ine "$($w.Bssid)")) { $note = 'roamed while measuring' }
+    $chan = $null
+    if ("$($w.Channel)" -match '(\d+)') { $chan = [int]$Matches[1] }
+    $pt = [pscustomobject]@{
+        NX = $cap.NX; NY = $cap.NY; Time = [datetime]::Now
+        Ssid = "$($w.Ssid)"; Bssid = "$($w.Bssid)"; Channel = $chan; Band = "$($w.Band)"
+        Dbm = $dbm; RxMbps = $w.RxMbps; TxMbps = $w.TxMbps
+        Util = $(if ($cinf) { $cinf.Util } else { $null }); Stations = $(if ($cinf) { $cinf.Stations } else { $null })
+        PingMs = $(if ($pings.Count -gt 0) { [math]::Round(($pings | Measure-Object -Average).Average, 1) } else { $null })
+        LossPc = $(if ($losses.Count -gt 0) { [math]::Round(($losses | Measure-Object -Average).Average, 1) } else { $null })
+        Samples = $cap.Rssi.Count; Note = $note; Aps = $aps.ToArray()
+    }
+    $sv.Points.Add($pt)
+    $sv.Dirty = $true
+    $script:SvSel = $sv.Points.Count - 1
+    Save-SurveyIfPath
+    Update-SurveyAll
+    $msg = "Point $($sv.Points.Count) saved: $(Format-SurveyNumber $dbm 1) dBm on $($pt.Ssid), $($aps.Count) APs heard."
+    if ($note) { $msg += " ($note)" }
+    if ($cap.ScanMsg) { $msg += " Scan: $($cap.ScanMsg)" }
+    elseif ($en.Error) { $msg += " AP list: $($en.Error)" }
+    Set-SurveyInfo $msg ($note -ne '' -or $cap.ScanMsg -ne '' -or $en.Error -ne '')
+}
+
+function Save-SurveyIfPath {
+    $sv = $script:Sv
+    if (-not $sv.Path) { return }
+    try { Save-Survey $sv.Path; $sv.Dirty = $false }
+    catch { Set-SurveyInfo "Could not save $($sv.Path): $($_.Exception.Message)" $true }
+}
+
+function Save-SurveyAs {
+    $sv = $script:Sv
+    if (-not $sv.Bmp) { return $false }
+    $dir = Get-SurveyFolder
+    if (-not (Test-Path -LiteralPath $dir)) { try { [void](New-Item -ItemType Directory -Path $dir -Force) } catch { } }
+    $d = New-Object System.Windows.Forms.SaveFileDialog
+    $d.Title = 'Save survey'; $d.Filter = 'WLANMon survey (*.json)|*.json'; $d.DefaultExt = 'json'
+    if (Test-Path -LiteralPath $dir) { $d.InitialDirectory = $dir }
+    $d.FileName = $(if ($sv.Path) { Split-Path -Leaf $sv.Path } else { 'Survey {0:yyyy-MM-dd HHmm}.json' -f [datetime]::Now })
+    if ($d.ShowDialog($script:ui.Form) -ne [System.Windows.Forms.DialogResult]::OK) { return $false }
+    try {
+        Save-Survey $d.FileName
+        $sv.Path = $d.FileName; $sv.Dirty = $false
+        Update-SurveyInfo
+        Set-SurveyInfo "Saved to $($d.FileName). New points are now saved there automatically." $false
+        return $true
+    } catch { Set-SurveyInfo "Could not save: $($_.Exception.Message)" $true; return $false }
+}
+
+function Confirm-SurveyDiscard {
+    # Returns $true when it is fine to replace/close the current survey (saving it first if the user asks to)
+    param([string]$When)
+    $sv = $script:Sv
+    if (-not $sv.Dirty -or $sv.Points.Count -eq 0) { return $true }
+    $r = [System.Windows.Forms.MessageBox]::Show("The survey has $($sv.Points.Count) point(s) that are not saved. Save them $When?", 'WLANMon survey', 'YesNoCancel', 'Warning')
+    if ($r -eq [System.Windows.Forms.DialogResult]::Cancel) { return $false }
+    if ($r -eq [System.Windows.Forms.DialogResult]::No) { return $true }
+    return (Save-SurveyAs)
+}
+
+function Select-SurveyImage {
+    $d = New-Object System.Windows.Forms.OpenFileDialog
+    $d.Title = 'Choose the floor plan image'
+    $d.Filter = 'Floor plan image|*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff|All files|*.*'
+    if ($d.ShowDialog($script:ui.Form) -eq [System.Windows.Forms.DialogResult]::OK) { return $d.FileName }
+    ''
+}
+
+function Set-SurveyState {
+    # Replace the current survey (the old floor plan and caches are released)
+    param($State)
+    $old = $script:Sv
+    if ($old.Bmp) { $old.Bmp.Dispose() }
+    if ($script:SvBase) { $script:SvBase.Bmp.Dispose(); $script:SvBase = $null }
+    $script:Sv = $State
+    $script:SvSel = -1; $script:SvMode = 'sample'; $script:SvScalePts.Clear()
+    $script:ui.SvScale.Text = 'Set scale'
+    Sync-SurveyReachUi
+    Update-SurveyAll
+}
+
+function Open-SurveyImage {
+    param([string]$Path)
+    $bmp = Import-SurveyImage $Path
+    $st = New-SurveyState
+    $st.Bmp = $bmp; $st.ImagePath = $Path
+    Set-SurveyState $st
+    Set-SurveyInfo "Loaded $(Split-Path -Leaf $Path). Next: Set scale (optional), then click the map where you are standing." $false
+}
+
+function Open-SurveyFile {
+    param([string]$Path)
+    $doc = Read-SurveyFile $Path
+    $dir = Split-Path -Parent $Path
+    $img = ''
+    if ($doc.Image) {
+        $cand = Join-Path $dir (Split-Path -Leaf $doc.Image)   # leaf only: a survey file cannot point outside its own folder
+        if (Test-Path -LiteralPath $cand) { $img = $cand }
+    }
+    if (-not $img) {
+        [void][System.Windows.Forms.MessageBox]::Show('The floor plan image saved with this survey was not found next to it. Choose the image to use.', 'WLANMon survey', 'OK', 'Information')
+        $img = Select-SurveyImage
+        if (-not $img) { return }
+    }
+    $bmp = Import-SurveyImage $img
+    $st = New-SurveyState
+    $st.Bmp = $bmp; $st.ImagePath = $img; $st.Path = $Path
+    $st.Unit = $doc.Unit; $st.UnitPerWidth = $doc.UnitPerWidth; $st.ReachFrac = $doc.ReachFrac
+    foreach ($p in $doc.Points) { $st.Points.Add($p) }
+    Set-SurveyState $st
+    Set-SurveyInfo "Opened $(Split-Path -Leaf $Path): $($st.Points.Count) point(s)." $false
+}
+
+function Show-ScaleDialog {
+    # Ask for the real-world length of the line just drawn. Returns @{ Dist; Unit } or $null.
+    $C = $script:C
+    $f = New-Ctl Form @{
+        Text = 'Set scale'; FormBorderStyle = 'FixedDialog'; StartPosition = 'CenterParent'; MaximizeBox = $false; MinimizeBox = $false
+        ShowInTaskbar = $false; BackColor = $C.Panel; ForeColor = $C.Text; Font = $script:Fonts.Body; AutoScaleMode = 'Dpi'
+    }
+    $f.AutoScaleDimensions = New-Object System.Drawing.SizeF(96, 96)
+    $f.ClientSize = New-Object System.Drawing.Size(360, 120)
+    $f.Controls.Add((New-Lbl 'How long is the line you just drew?' $script:Fonts.Body $C.Text @{ Location = (New-Object System.Drawing.Point(14, 14)); Size = (New-Object System.Drawing.Size(330, 20)) }))
+    $tb = New-Ctl TextBox @{ Location = (New-Object System.Drawing.Point(16, 42)); Width = 120 }
+    Set-DarkInput $tb
+    $cb = New-Ctl ComboBox @{ DropDownStyle = 'DropDownList'; FlatStyle = 'Flat'; Location = (New-Object System.Drawing.Point(146, 42)); Width = 80 }
+    Set-DarkInput $cb
+    [void]$cb.Items.AddRange(@('feet', 'metres'))
+    $cb.SelectedIndex = $(if ($script:Sv.Unit -eq 'm') { 1 } else { 0 })
+    $ok = New-FlatButton 'OK' 80 $true; $ok.Location = New-Object System.Drawing.Point(180, 82); $ok.DialogResult = 'OK'
+    $cancel = New-FlatButton 'Cancel' 80; $cancel.Location = New-Object System.Drawing.Point(266, 82); $cancel.DialogResult = 'Cancel'
+    $f.Controls.AddRange(@($tb, $cb, $ok, $cancel))
+    $f.AcceptButton = $ok; $f.CancelButton = $cancel
+    try {
+        if ($f.ShowDialog($script:ui.Form) -ne [System.Windows.Forms.DialogResult]::OK) { return $null }
+        $n = ConvertTo-SurveyNumber ($tb.Text.Trim() -replace ',', '.')
+        if ($null -eq $n -or $n -le 0 -or $n -gt 100000) { return $null }
+        return @{ Dist = $n; Unit = $(if ($cb.SelectedIndex -eq 1) { 'm' } else { 'ft' }) }
+    } finally { $f.Dispose() }
+}
+
+function Complete-SurveyScale {
+    $sv = $script:Sv
+    $a = $script:SvScalePts[0]; $b = $script:SvScalePts[1]
+    $dx = ($b.NX - $a.NX) * $sv.Bmp.Width; $dy = ($b.NY - $a.NY) * $sv.Bmp.Height
+    $px = [math]::Sqrt($dx * $dx + $dy * $dy)
+    if ($px -lt 5) { Set-SurveyInfo 'Those two points are too close together. Try again with two points further apart.' $true; $script:SvScalePts.Clear(); return }
+    $r = Show-ScaleDialog
+    if (-not $r) {
+        Set-SurveyInfo 'Scale not set (no valid length entered).' $true
+    } else {
+        $sv.Unit = $r.Unit
+        $sv.UnitPerWidth = $r.Dist * $sv.Bmp.Width / $px
+        $sv.ReachFrac = [math]::Min(0.6, [math]::Max(0.02, $(if ($sv.Unit -eq 'm') { 10.0 } else { 30.0 }) / $sv.UnitPerWidth))   # default reach: 30 ft / 10 m
+        $sv.Dirty = $true
+        Save-SurveyIfPath
+        Set-SurveyInfo ("Scale set: the plan is {0:0.#} {1} wide." -f $sv.UnitPerWidth, $sv.Unit) $false
+    }
+    $script:SvMode = 'sample'; $script:SvScalePts.Clear()
+    $script:ui.SvScale.Text = 'Set scale'
+    Sync-SurveyReachUi
+    Update-SurveyAll
+}
+
+function Sync-SurveyReachUi {
+    # The Reach box shows feet/metres once the scale is set, otherwise a percentage of the plan width
+    $sv = $script:Sv; $ui = $script:ui
+    $script:SvRebuilding = $true
+    try {
+        if ($sv.UnitPerWidth) {
+            $ui.SvReachLbl.Text = "Reach ($($sv.Unit))"
+            $v = [int][math]::Round($sv.ReachFrac * $sv.UnitPerWidth)
+        } else {
+            $ui.SvReachLbl.Text = 'Reach (% width)'
+            $v = [int][math]::Round($sv.ReachFrac * 100)
+        }
+        $ui.SvReach.Value = [math]::Min([decimal]$ui.SvReach.Maximum, [math]::Max([decimal]$ui.SvReach.Minimum, [decimal]$v))
+    } finally { $script:SvRebuilding = $false }
+}
+
+function Update-SurveyAll {
+    $script:SvHeatDirty = $true
+    Update-SurveyList
+    Update-SurveyInfo
+    $script:ui.SvMap.Invalidate()
+}
+
+function Update-SurveyInfo {
+    $sv = $script:Sv
+    if (-not $sv.Bmp) { Set-SurveyInfo 'Load a floor plan image (Load floor plan…) or open a saved survey to begin.' $false; return }
+    $scale = $(if ($sv.UnitPerWidth) { ('plan is {0:0.#} {1} wide' -f $sv.UnitPerWidth, $sv.Unit) } else { 'scale not set' })
+    $file = $(if ($sv.Path) { "  ·  saved to $(Split-Path -Leaf $sv.Path)" } elseif ($sv.Points.Count -gt 0) { '  ·  not saved yet (use Save…)' } else { '' })
+    Set-SurveyInfo ("{0} × {1} px  ·  {2}  ·  {3} point(s){4}  ·  Click empty map to measure; click a pin to select it and list its nearby APs." -f $sv.Bmp.Width, $sv.Bmp.Height, $scale, $sv.Points.Count, $file) $false
+}
+
+function Update-SurveyList {
+    $lv = $script:ui.SvList; $sv = $script:Sv
+    $script:SvRebuilding = $true
+    $lv.BeginUpdate()
+    try {
+        $lv.Items.Clear()
+        for ($i = 0; $i -lt $sv.Points.Count; $i++) {
+            $p = $sv.Points[$i]
+            $best = Get-SurveyValue $p 'best' $script:SvFilter
+            $cnt = Get-SurveyValue $p 'count' $script:SvFilter
+            $it = New-Object System.Windows.Forms.ListViewItem("$($i + 1)")
+            $cols = @(
+                ([datetime]$p.Time).ToString('HH:mm:ss'), "$($p.Ssid)", "$($p.Bssid)", $(if ($null -ne $p.Channel) { "$($p.Channel)" } else { '–' }),
+                $(if ($null -ne $p.Dbm) { "$(Format-SurveyNumber $p.Dbm 1)" } else { '–' }), (Format-SurveyNumber $best 0), (Format-SurveyNumber $cnt 0),
+                $(if ($null -ne $p.Util) { "$($p.Util)%" } else { '–' }), $(if ($null -ne $p.PingMs) { "$(Format-SurveyNumber $p.PingMs 1) ms" } else { '–' }),
+                $(if ($null -ne $p.LossPc) { "$(Format-SurveyNumber $p.LossPc 1)%" } else { '–' }), $(if ($null -ne $p.RxMbps) { "$(Format-SurveyNumber $p.RxMbps 0)" } else { '–' }), "$($p.Note)"
+            )
+            foreach ($cv in $cols) { [void]$it.SubItems.Add($cv) }
+            $it.Tag = $i
+            [void]$lv.Items.Add($it)
+            if ($i -eq $script:SvSel) { $it.Selected = $true; $it.EnsureVisible() }
+        }
+    } finally { $lv.EndUpdate(); $script:SvRebuilding = $false }
+    Update-SurveyApList
+}
+
+function Set-SurveyMaximized {
+    # Hide the header, status cards, page tabs and the two tables so the map gets the whole window (the survey toolbars stay)
+    param([bool]$On)
+    $ui = $script:ui
+    $script:SvMax = $On
+    foreach ($c in $ui.Chrome) { $c.Visible = -not $On }
+    $ui.SvBot.Visible = -not $On
+    $ui.SvMaxBtn.Text = $(if ($On) { 'Restore (Esc)' } else { 'Maximize map' })
+    $ui.SvMap.Invalidate()
+}
+
+function Find-SurveyPin {
+    # Index of the pin nearest to a mouse position within Radius pixels, or -1
+    param([double]$X, [double]$Y, [double]$Radius)
+    $lay = $script:SvLay; $sv = $script:Sv
+    $near = -1; $bestD = $Radius
+    if (-not $lay) { return -1 }
+    for ($i = 0; $i -lt $sv.Points.Count; $i++) {
+        $d = [math]::Sqrt([math]::Pow($lay.X + $sv.Points[$i].NX * $lay.W - $X, 2) + [math]::Pow($lay.Y + $sv.Points[$i].NY * $lay.H - $Y, 2))
+        if ($d -lt $bestD) { $bestD = $d; $near = $i }
+    }
+    $near
+}
+
+function Update-SurveyApList {
+    # The access points heard at the selected point, strongest first
+    $ui = $script:ui; $sv = $script:Sv
+    $lv = $ui.SvApList
+    if (-not $lv) { return }
+    $lv.BeginUpdate()
+    try {
+        $lv.Items.Clear()
+        if ($script:SvSel -ge 0 -and $script:SvSel -lt $sv.Points.Count) {
+            $p = $sv.Points[$script:SvSel]
+            $all = @($p.Aps | Where-Object { $_ })
+            $aps = @($all | Where-Object { Test-SpecFilter $_ $script:SvFilter } | Sort-Object { $(if ($null -ne $_.Dbm) { [int]$_.Dbm } else { -999 }) } -Descending)
+            foreach ($a in $aps) {
+                $it = New-Object System.Windows.Forms.ListViewItem("$($a.Ssid)")
+                foreach ($cv in @("$($a.Bssid)", "$($a.BandText)", $(if ($null -ne $a.Channel) { "$($a.Channel)" } else { '–' }), $(if ($a.Width) { "$($a.Width)" } else { '–' }), $(if ($null -ne $a.Dbm) { "$($a.Dbm)" } else { '–' }), $(if ($null -ne $a.Util) { "$($a.Util)%" } else { '–' }))) { [void]$it.SubItems.Add($cv) }
+                if ("$($a.Bssid)" -ieq "$($p.Bssid)") { $it.ForeColor = $script:C.Accent }   # the AP you were connected to
+                [void]$lv.Items.Add($it)
+            }
+            $ui.SvApTitle.Text = "Point $($script:SvSel + 1): $($aps.Count) of $($all.Count) APs heard (filter applies)  ·  blue = connected AP"
+        } else {
+            $ui.SvApTitle.Text = 'Nearby APs: click a pin on the map (or pick a row in the table) to list the APs heard there'
+        }
+    } finally { $lv.EndUpdate() }
+}
+
+function Get-SurveyApPlot {
+    # Estimated AP positions on the plan. An AP has no known location, so it is placed at the average of the points
+    # that heard it, weighted heavily towards where it was loudest. BSSIDs that differ only in the last octet (several
+    # SSIDs on one radio) are drawn as one marker. With a point selected, only the APs heard there are returned.
+    param([int]$Sel)
+    $sv = $script:Sv
+    $key = "$Sel|$($script:SvFilter)"
+    if ($script:SvApCache -and $script:SvApCache.Key -eq $key) { return , $script:SvApCache.List }
+    $groups = @{}
+    for ($i = 0; $i -lt $sv.Points.Count; $i++) {
+        foreach ($a in @($sv.Points[$i].Aps)) {
+            if (-not $a -or $null -eq $a.Dbm -or -not $a.Bssid) { continue }
+            if (-not (Test-SpecFilter $a $script:SvFilter)) { continue }
+            $b = "$($a.Bssid)".ToLowerInvariant()
+            $gk = $(if ($b.Length -ge 14) { $b.Substring(0, 14) } else { $b }) + '|' + $a.BandText
+            $g = $groups[$gk]
+            if (-not $g) { $g = @{ Obs = @{}; Ssids = @{}; Top = $a }; $groups[$gk] = $g }
+            if ($a.Dbm -gt $g.Top.Dbm) { $g.Top = $a }
+            $g.Ssids["$($a.Ssid)"] = $true
+            if (-not $g.Obs.ContainsKey($i) -or $a.Dbm -gt $g.Obs[$i]) { $g.Obs[$i] = [double]$a.Dbm }
+        }
+    }
+    $out = New-Object System.Collections.Generic.List[object]
+    foreach ($g in $groups.Values) {
+        if ($Sel -ge 0 -and -not $g.Obs.ContainsKey($Sel)) { continue }
+        $best = [double]$g.Top.Dbm
+        if ($Sel -lt 0 -and $best -lt -80) { continue }   # too faint to place sensibly
+        $sx = 0.0; $sy = 0.0; $sw = 0.0
+        foreach ($i in $g.Obs.Keys) {
+            $w = [math]::Pow(10, ($g.Obs[$i] - $best) / 5.0)   # 10 dB weaker = 100x less weight
+            $sx += $w * $sv.Points[$i].NX; $sy += $w * $sv.Points[$i].NY; $sw += $w
+        }
+        $out.Add([pscustomobject]@{
+                NX = $sx / $sw; NY = $sy / $sw; Ssid = "$($g.Top.Ssid)"; SsidCount = $g.Ssids.Count; Channel = $g.Top.Channel
+                BandText = "$($g.Top.BandText)"; Best = $best; AtSel = $(if ($Sel -ge 0) { $g.Obs[$Sel] } else { $null }); Seen = $g.Obs.Count
+            })
+    }
+    $list = @($out | Sort-Object Best -Descending | Select-Object -First 60)
+    $script:SvApCache = @{ Key = $key; List = $list }
+    , $list
+}
+
+function Remove-SurveySelected {
+    $sv = $script:Sv
+    if ($script:SvSel -lt 0 -or $script:SvSel -ge $sv.Points.Count) { Set-SurveyInfo 'Select a point first (right-click its pin, or pick it in the table).' $true; return }
+    $n = $script:SvSel + 1
+    $sv.Points.RemoveAt($script:SvSel)
+    $script:SvSel = -1
+    $sv.Dirty = $true
+    Save-SurveyIfPath
+    Update-SurveyAll
+    Set-SurveyInfo "Deleted point $n." $false
+}
+
+# ---- Drawing ------------------------------------------------------------------------
+function Get-SurveyGdi {
+    if (-not $script:SvGdi) {
+        $C = $script:C
+        $script:SvGdi = @{
+            PinOuter = New-Object System.Drawing.Pen((Get-Color '#0B1220'), 3.5)
+            PinInner = New-Object System.Drawing.Pen([System.Drawing.Color]::White, 1.5)
+            Sel      = New-Object System.Drawing.Pen($C.Accent, 2.5)
+            Cap      = New-Object System.Drawing.Pen($C.Accent, 3)
+            ScaleLn  = New-Object System.Drawing.Pen($C.Warn, 2)
+            Shadow   = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(170, 0, 0, 0))
+            White    = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::White)
+            NoVal    = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(200, 154, 163, 175))
+            Swatch   = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::White)
+            Ia       = New-Object System.Drawing.Imaging.ImageAttributes
+        }
+        $script:SvGdi.Ia.SetWrapMode([System.Drawing.Drawing2D.WrapMode]::TileFlipXY)   # no half-transparent seams at the bitmap edges
+    }
+    $script:SvGdi
+}
+
+function Get-SurveyBase {
+    # The floor plan scaled once to its on-screen size (rebuilt when the panel is resized)
+    param([int]$W, [int]$H)
+    $b = $script:SvBase
+    if ($b -and $b.W -eq $W -and $b.H -eq $H -and [object]::ReferenceEquals($b.Src, $script:Sv.Bmp)) { return $b.Bmp }
+    if ($b) { $b.Bmp.Dispose() }
+    $bmp = New-Object System.Drawing.Bitmap($W, $H, [System.Drawing.Imaging.PixelFormat]::Format32bppPArgb)
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    try {
+        $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+        $g.DrawImage($script:Sv.Bmp, 0, 0, $W, $H)
+    } finally { $g.Dispose() }
+    $script:SvBase = @{ W = $W; H = $H; Src = $script:Sv.Bmp; Bmp = $bmp }
+    $bmp
+}
+
+function Format-SurveyDistance {
+    param([double]$Units)
+    $dec = $(if ($Units -lt 10) { 1 } else { 0 })
+    ([math]::Round($Units, $dec)).ToString($(if ($dec -eq 0) { '0' } else { '0.#' }), $script:Inv)
+}
+
+function Draw-SurveyMap {
+    # Floor plan, heat map, scale bar and pins into the rectangle X,Y,W,H. K scales pins and text (1 on screen, larger when exporting).
+    param($g, [double]$X, [double]$Y, [double]$W, [double]$H, [double]$K, $Base)
+    $sv = $script:Sv; $gd = Get-SurveyGdi; $ui = $script:ui
+    if ($script:SvHeatDirty) { Update-SurveyHeat }
+    $def = Get-SurveyMetricDef $script:S.SurveyMetric
+    $dest = New-Object System.Drawing.Rectangle([int][math]::Round($X), [int][math]::Round($Y), [int][math]::Round($W), [int][math]::Round($H))
+    $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+    $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+    $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+    if ($Base) { $g.DrawImage($Base, $dest) }
+    else { $g.DrawImage($sv.Bmp, $dest, 0, 0, $sv.Bmp.Width, $sv.Bmp.Height, [System.Drawing.GraphicsUnit]::Pixel, $gd.Ia) }
+
+    if ($ui.SvHeat.Checked -and $script:SvHeat) {
+        $ht = $script:SvHeat
+        $sc = $W / $sv.Bmp.Width
+        $hd = New-Object System.Drawing.Rectangle($dest.X, $dest.Y, [int][math]::Round($ht.GW * $ht.Cell * $sc), [int][math]::Round($ht.GH * $ht.Cell * $sc))
+        $g.SetClip($dest)
+        $g.DrawImage($ht.Bmp, $hd, 0, 0, $ht.GW, $ht.GH, [System.Drawing.GraphicsUnit]::Pixel, $gd.Ia)
+        $g.ResetClip()
+    }
+
+    # Scale bar
+    if ($sv.UnitPerWidth) {
+        $upp = $sv.UnitPerWidth / $W   # real-world units per drawn pixel
+        $raw = 130.0 * $K * $upp
+        $mag = [math]::Pow(10, [math]::Floor([math]::Log10($raw)))
+        $nice = $mag
+        foreach ($m in 1, 2, 5, 10) { if ($m * $mag -le $raw) { $nice = $m * $mag } }
+        $barPx = $nice / $upp
+        $font = New-Object System.Drawing.Font('Segoe UI', [single](9 * $K))
+        try {
+            $txt = "$(Format-SurveyDistance $nice) $($sv.Unit)"
+            $tsz = $g.MeasureString($txt, $font)
+            $bx = $X + 10 * $K; $by = $Y + $H - 14 * $K
+            $bw = [math]::Max($barPx, $tsz.Width) + 12 * $K
+            $g.FillRectangle($gd.Shadow, [single]($bx - 6 * $K), [single]($by - $tsz.Height - 8 * $K), [single]$bw, [single]($tsz.Height + 16 * $K))
+            $g.DrawLine($gd.PinInner, [single]$bx, [single]$by, [single]($bx + $barPx), [single]$by)
+            $g.DrawLine($gd.PinInner, [single]$bx, [single]($by - 4 * $K), [single]$bx, [single]($by + 4 * $K))
+            $g.DrawLine($gd.PinInner, [single]($bx + $barPx), [single]($by - 4 * $K), [single]($bx + $barPx), [single]($by + 4 * $K))
+            $g.DrawString($txt, $font, $gd.White, [single]$bx, [single]($by - $tsz.Height - 4 * $K))
+        } finally { $font.Dispose() }
+    }
+
+    # Pins, coloured by the value of the chosen metric (grey = no value for this metric)
+    if ($ui.SvPins.Checked) {
+        $r = 6.0 * $K
+        $br = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::White)
+        try {
+            for ($i = 0; $i -lt $sv.Points.Count; $i++) {
+                $p = $sv.Points[$i]
+                $cx = $X + $p.NX * $W; $cy = $Y + $p.NY * $H
+                $v = $(if ($i -lt $script:SvVals.Count) { $script:SvVals[$i] } else { $null })
+                $fill = $(if ($null -ne $v) { $br.Color = (Get-SurveyColor (Get-SurveyGoodness $def ([double]$v))); $br } else { $gd.NoVal })
+                $g.DrawEllipse($gd.PinOuter, [single]($cx - $r), [single]($cy - $r), [single](2 * $r), [single](2 * $r))
+                $g.FillEllipse($fill, [single]($cx - $r), [single]($cy - $r), [single](2 * $r), [single](2 * $r))
+                $g.DrawEllipse($gd.PinInner, [single]($cx - $r), [single]($cy - $r), [single](2 * $r), [single](2 * $r))
+                if ($K -eq 1 -and $i -eq $script:SvSel) {
+                    $g.DrawEllipse($gd.Sel, [single]($cx - $r - 4), [single]($cy - $r - 4), [single](2 * $r + 8), [single](2 * $r + 8))
+                }
+            }
+        } finally { $br.Dispose() }
+    }
+
+    # Estimated AP positions (diamonds). With a point selected: the APs heard there, joined to it by a thin line.
+    if ($ui.SvAps.Checked) {
+        $sel = $(if ($K -eq 1 -and $script:SvSel -ge 0 -and $script:SvSel -lt $sv.Points.Count) { $script:SvSel } else { -1 })
+        $font = New-Object System.Drawing.Font('Segoe UI', [single](8 * $K))
+        $ln = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(120, 255, 255, 255), [single](1 * $K))
+        $br = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::White)
+        try {
+            $ln.DashStyle = [System.Drawing.Drawing2D.DashStyle]::Dash
+            $aps = Get-SurveyApPlot $sel   # the function returns the list wrapped in a one-item array; plain assignment unwraps it
+            if ($sel -ge 0) { $sx = $X + $sv.Points[$sel].NX * $W; $sy = $Y + $sv.Points[$sel].NY * $H }
+            foreach ($ap in $aps) {
+                $cx = $X + $ap.NX * $W; $cy = $Y + $ap.NY * $H; $r = 7.0 * $K
+                if ($sel -ge 0) { $g.DrawLine($ln, [single]$sx, [single]$sy, [single]$cx, [single]$cy) }
+                $br.Color = $(if ($ap.BandText -match '^2') { [System.Drawing.Color]::FromArgb(245, 158, 11) } elseif ($ap.BandText -match '^6') { [System.Drawing.Color]::FromArgb(168, 85, 247) } else { [System.Drawing.Color]::FromArgb(56, 189, 248) })
+                $dia = [System.Drawing.PointF[]]@((New-Object System.Drawing.PointF([single]$cx, [single]($cy - $r))), (New-Object System.Drawing.PointF([single]($cx + $r), [single]$cy)), (New-Object System.Drawing.PointF([single]$cx, [single]($cy + $r))), (New-Object System.Drawing.PointF([single]($cx - $r), [single]$cy)))
+                $g.FillPolygon($br, $dia)
+                $g.DrawPolygon($gd.PinOuter, $dia)
+                $g.DrawPolygon($gd.PinInner, $dia)
+                $txt = "$($ap.Ssid)$(if ($ap.SsidCount -gt 1) { " +$($ap.SsidCount - 1)" })  ch $(if ($null -ne $ap.Channel) { $ap.Channel } else { '–' })$(if ($null -ne $ap.AtSel) { "  $([int]$ap.AtSel) dBm" })"
+                $ts = $g.MeasureString($txt, $font)
+                $g.FillRectangle($gd.Shadow, [single]($cx + $r + 2 * $K), [single]($cy - $ts.Height / 2), [single]$ts.Width, [single]$ts.Height)
+                $g.DrawString($txt, $font, $gd.White, [single]($cx + $r + 2 * $K), [single]($cy - $ts.Height / 2))
+            }
+        } catch {
+            if ($K -eq 1) { Set-SurveyInfo "AP layer error: $($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))" $true }
+        } finally { $font.Dispose(); $ln.Dispose(); $br.Dispose() }
+    }
+}
+
+function Draw-SurveyLegend {
+    param($g, [double]$X, [double]$Y, [double]$K, $Def)
+    $gd = Get-SurveyGdi; $C = $script:C
+    $font = New-Object System.Drawing.Font('Segoe UI', [single](8.25 * $K))
+    $bold = New-Object System.Drawing.Font('Segoe UI Semibold', [single](8.5 * $K))
+    $br = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::White)
+    try {
+        $title = $Def.Label + $(if ($Def.Up) { '' } else { '   (lower is better)' })
+        $g.DrawString($title, $bold, $gd.Swatch, [single]$X, [single]$Y)
+        $by = $Y + 18 * $K; $bw = 300.0 * $K; $bh = 12.0 * $K
+        $steps = 60
+        for ($s = 0; $s -lt $steps; $s++) {
+            $v = $Def.Lo + ($Def.Hi - $Def.Lo) * ($s / ($steps - 1.0))
+            $br.Color = Get-SurveyColor (Get-SurveyGoodness $Def $v)
+            $g.FillRectangle($br, [single]($X + $bw * $s / $steps), [single]$by, [single]($bw / $steps + 1), [single]$bh)
+        }
+        $muted = New-Object System.Drawing.SolidBrush($C.Muted)
+        try {
+            $g.DrawString((Format-SurveyNumber $Def.Lo $Def.Dec), $font, $muted, [single]$X, [single]($by + $bh + 1))
+            $hi = "$(Format-SurveyNumber $Def.Hi $Def.Dec) $($Def.Unit)"
+            $hs = $g.MeasureString($hi, $font)
+            $g.DrawString($hi, $font, $muted, [single]($X + $bw - $hs.Width), [single]($by + $bh + 1))
+        } finally { $muted.Dispose() }
+    } finally { $font.Dispose(); $bold.Dispose(); $br.Dispose() }
+}
+
+function Draw-Survey {
+    param($g, [int]$w, [int]$h)
+    $C = $script:C; $fn = $script:Fonts; $gd = Get-SurveyGdi; $sv = $script:Sv
+    $g.Clear($C.Bg)
+    $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+    $script:SvLay = $null
+    $legendH = 46; $m = 8
+    $aw = $w - 2 * $m; $ah = $h - $legendH - $m
+    if (-not $sv.Bmp) {
+        $sf = New-Object System.Drawing.StringFormat; $sf.Alignment = 'Center'; $sf.LineAlignment = 'Center'
+        $g.DrawString("No floor plan loaded`nUse Load floor plan… (PNG, JPG, BMP) or open a saved survey.`nThen set the scale, stand somewhere on the plan, and click that spot on the map to measure.", $fn.Body, $gd.Swatch, (New-Object System.Drawing.RectangleF(0, 0, $w, $h)), $sf)
+        return
+    }
+    if ($aw -lt 40 -or $ah -lt 40) { return }
+    $sc = [math]::Min($aw / $sv.Bmp.Width, $ah / $sv.Bmp.Height)
+    $dw = [int][math]::Max(1, [math]::Round($sv.Bmp.Width * $sc)); $dh = [int][math]::Max(1, [math]::Round($sv.Bmp.Height * $sc))
+    $x = [int]($m + ($aw - $dw) / 2); $y = [int]($m + ($ah - $dh) / 2)
+    $script:SvLay = @{ X = $x; Y = $y; W = $dw; H = $dh }
+    Draw-SurveyMap $g $x $y $dw $dh 1.0 (Get-SurveyBase $dw $dh)
+
+    # Scale-setting line
+    if ($script:SvMode -eq 'scale' -and $script:SvScalePts.Count -gt 0) {
+        $pts = @($script:SvScalePts | ForEach-Object { New-Object System.Drawing.PointF([single]($x + $_.NX * $dw), [single]($y + $_.NY * $dh)) })
+        foreach ($pt in $pts) { $g.DrawEllipse($gd.ScaleLn, [single]($pt.X - 5), [single]($pt.Y - 5), [single]10, [single]10) }
+        if ($pts.Count -eq 2) { $g.DrawLine($gd.ScaleLn, $pts[0], $pts[1]) }
+        elseif ($script:SvHover) { $g.DrawLine($gd.ScaleLn, $pts[0], (New-Object System.Drawing.PointF([single]$script:SvHover.X, [single]$script:SvHover.Y))) }
+    }
+
+    # Measurement in progress: a ring that fills as the time runs out
+    $cap = $script:SvCap
+    if ($cap) {
+        $cx = $x + $cap.NX * $dw; $cy = $y + $cap.NY * $dh
+        $frac = [math]::Min(1.0, ([datetime]::Now - $cap.Start).TotalSeconds / [math]::Max(1, $cap.Secs))
+        $g.DrawEllipse($gd.PinOuter, [single]($cx - 14), [single]($cy - 14), [single]28, [single]28)
+        $g.DrawArc($gd.Cap, [single]($cx - 14), [single]($cy - 14), [single]28, [single]28, [single]-90, [single](360 * $frac))
+    }
+
+    # Legend
+    $def = Get-SurveyMetricDef $script:S.SurveyMetric
+    Draw-SurveyLegend $g ($m + 4) ($h - $legendH + 2) 1.0 $def
+    $withVal = @($script:SvVals | Where-Object { $null -ne $_ }).Count
+    $cnt = "$withVal of $($sv.Points.Count) point(s) have a value for this metric"
+    $cs = $g.MeasureString($cnt, $fn.Small)
+    $g.DrawString($cnt, $fn.Small, $gd.Swatch, [single]($w - $cs.Width - 12), [single]($h - $legendH + 4))
+
+    # Hover readout for the pin under the cursor
+    $hov = $script:SvHover
+    if ($hov -and -not $cap) {
+        $near = -1; $bestD = 14.0
+        for ($i = 0; $i -lt $sv.Points.Count; $i++) {
+            $p = $sv.Points[$i]
+            $d = [math]::Sqrt([math]::Pow($x + $p.NX * $dw - $hov.X, 2) + [math]::Pow($y + $p.NY * $dh - $hov.Y, 2))
+            if ($d -lt $bestD) { $bestD = $d; $near = $i }
+        }
+        if ($near -ge 0) {
+            $p = $sv.Points[$near]
+            $best = Get-SurveyValue $p 'best' $script:SvFilter
+            $lines = @(
+                ("Point {0}  ·  {1:HH:mm:ss}" -f ($near + 1), [datetime]$p.Time),
+                "$($p.Ssid)  $($p.Bssid)",
+                ("Ch {0} {1}  ·  {2} dBm  ·  Rx {3} / Tx {4} Mbps" -f $(if ($null -ne $p.Channel) { $p.Channel } else { '–' }), $p.Band, (Format-SurveyNumber $p.Dbm 1), (Format-SurveyNumber $p.RxMbps 0), (Format-SurveyNumber $p.TxMbps 0)),
+                ("Utilization {0}%  ·  Ping {1} ms  ·  Loss {2}%" -f (Format-SurveyNumber $p.Util 0), (Format-SurveyNumber $p.PingMs 1), (Format-SurveyNumber $p.LossPc 1)),
+                ("{0} APs heard  ·  strongest matching the filter: {1} dBm" -f @($p.Aps).Count, (Format-SurveyNumber $best 0))
+            )
+            if ($p.Note) { $lines += "$($p.Note)" }
+            $tw = 0.0; $th = 0.0
+            foreach ($ln in $lines) { $sz = $g.MeasureString($ln, $fn.Body); $tw = [math]::Max($tw, $sz.Width); $th += $sz.Height }
+            $bx = $hov.X + 16; if (($bx + $tw + 14) -gt $w) { $bx = $hov.X - $tw - 24 }
+            $by = $hov.Y + 16; if (($by + $th + 10) -gt $h) { $by = $h - $th - 10 }
+            $g.FillRectangle($script:Gdi.TipBg, [single]$bx, [single]$by, [single]($tw + 12), [single]($th + 8))
+            $g.DrawRectangle($script:Gdi.TipPen, [single]$bx, [single]$by, [single]($tw + 12), [single]($th + 8))
+            $yy = $by + 4
+            foreach ($ln in $lines) { $g.DrawString($ln, $fn.Body, $script:Gdi.Text, [single]($bx + 6), [single]$yy); $yy += $g.MeasureString($ln, $fn.Body).Height }
+        }
+    }
+}
+
+function Export-SurveyPng {
+    param([string]$Path)
+    $sv = $script:Sv
+    $iw = $sv.Bmp.Width; $ih = $sv.Bmp.Height
+    $k = [math]::Max(1.0, $iw / 1000.0)
+    $strip = [int](56 * $k)
+    $bmp = New-Object System.Drawing.Bitmap($iw, ($ih + $strip), [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    try {
+        $g.Clear($script:C.Bg)
+        Draw-SurveyMap $g 0 0 $iw $ih $k $null
+        Draw-SurveyLegend $g (12 * $k) ($ih + 6 * $k) $k (Get-SurveyMetricDef $script:S.SurveyMetric)
+    } finally { $g.Dispose() }
+    try { $bmp.Save($Path, [System.Drawing.Imaging.ImageFormat]::Png) } finally { $bmp.Dispose() }
+}
+
+# ---- The page -----------------------------------------------------------------------
+function Build-SurveyPage {
+    param($Page)
+    $C = $script:C; $ui = $script:ui
+    $ui.SvTip = New-Object System.Windows.Forms.ToolTip
+
+    # Map (fill)
+    $map = New-Ctl Panel @{ Dock = 'Fill'; BackColor = $C.Bg; Cursor = 'Cross' }
+    [System.Windows.Forms.Control].GetProperty('DoubleBuffered', [System.Reflection.BindingFlags]'Instance,NonPublic').SetValue($map, $true)
+    $ui.SvMap = $map
+    $map.Add_Paint({ param($s, $e) try { Draw-Survey $e.Graphics $s.ClientSize.Width $s.ClientSize.Height } catch { Set-StatusText "Survey error: $($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))" $true } })
+    $map.Add_Resize({ param($s, $e) $s.Invalidate() })
+    $map.Add_MouseMove({ param($s, $e) $script:SvHover = $e.Location; $s.Invalidate() })
+    $map.Add_MouseLeave({ param($s, $e) $script:SvHover = $null; $s.Invalidate() })
+    $map.Add_MouseDown({
+            param($s, $e)
+            try {
+                $lay = $script:SvLay; $sv = $script:Sv
+                if (-not $lay -or -not $sv.Bmp) { return }
+                $nx = ($e.X - $lay.X) / [double]$lay.W; $ny = ($e.Y - $lay.Y) / [double]$lay.H
+                if ($e.Button -eq 'Right') {   # select the nearest pin (or nothing)
+                    $script:SvSel = Find-SurveyPin $e.X $e.Y 16.0
+                    Update-SurveyList; $s.Invalidate()
+                    return
+                }
+                if ($e.Button -ne 'Left' -or $nx -lt 0 -or $nx -gt 1 -or $ny -lt 0 -or $ny -gt 1) { return }
+                if ($script:SvMode -eq 'scale') {
+                    $script:SvScalePts.Add(@{ NX = $nx; NY = $ny })
+                    if ($script:SvScalePts.Count -ge 2) { $s.Invalidate(); Complete-SurveyScale }
+                    else { Set-SurveyInfo 'Now click the other end of the known distance.' $false; $s.Invalidate() }
+                } else {
+                    $hit = Find-SurveyPin $e.X $e.Y 12.0
+                    if ($hit -ge 0) {   # clicking an existing pin selects it (and lists its APs) instead of measuring again
+                        $script:SvSel = $hit
+                        Update-SurveyList; $s.Invalidate()
+                        return
+                    }
+                    Start-SurveyCapture $nx $ny
+                }
+            } catch { Set-SurveyInfo "Survey error: $($_.Exception.Message)" $true }
+        })
+
+    # Toolbars: flow panels that grow and wrap, so nothing is cut off in a narrow window
+    $newBar = { New-Ctl FlowLayoutPanel @{ Dock = 'Top'; AutoSize = $true; AutoSizeMode = 'GrowAndShrink'; WrapContents = $true; BackColor = $C.Panel; Padding = (New-Pad 8 6 8 2) } }
+    $bar1 = & $newBar
+    $bar2 = & $newBar
+    $btn = {
+        param($text, $w, $primary = $false)
+        $b = New-FlatButton $text $w $primary
+        $b.Height = 28; $b.Margin = New-Pad 0 0 6 4
+        $b
+    }
+    $ui.SvLoad = & $btn 'Load floor plan…' 120 $true
+    $ui.SvOpen = & $btn 'Open survey…' 100
+    $ui.SvSave = & $btn 'Save survey…' 100
+    $ui.SvExport = & $btn 'Export PNG…' 96
+    $ui.SvScale = & $btn 'Set scale' 90
+    $ui.SvDelete = & $btn 'Delete point' 96
+    $ui.SvClear = & $btn 'Clear points' 96
+    $ui.SvMaxBtn = & $btn 'Maximize map' 110
+    $ui.SvMaxBtn.Add_Click({ Set-SurveyMaximized (-not $script:SvMax) })
+    $ui.SvTip.SetToolTip($ui.SvMaxBtn, "Hides the header, status cards, page tabs and the tables so the floor plan fills the window. F11 or Esc also toggles it.`nStart monitoring first: the header is hidden while maximized.")
+    $bar1.Controls.AddRange(@($ui.SvLoad, $ui.SvOpen, $ui.SvSave, $ui.SvExport, $ui.SvScale, $ui.SvDelete, $ui.SvClear, $ui.SvMaxBtn))
+    $ui.Form.KeyPreview = $true
+    $ui.Form.Add_KeyDown({
+            param($s, $e)
+            if ($e.KeyCode -eq 'F11' -and $script:ui.Pages.Survey.Visible) { Set-SurveyMaximized (-not $script:SvMax); $e.Handled = $true }
+            elseif ($e.KeyCode -eq 'Escape' -and $script:SvMax) { Set-SurveyMaximized $false; $e.Handled = $true }
+        })
+
+    $lbl = { param($t, $w) New-Lbl $t $script:Fonts.Body $C.Muted @{ Width = $w; Height = 24; Margin = (New-Pad 8 2 2 0); TextAlign = 'MiddleLeft' } }
+    $metrics = @(Get-SurveyMetrics)
+    $ui.SvMetric = New-Ctl ComboBox @{ DropDownStyle = 'DropDownList'; FlatStyle = 'Flat'; Width = 330; Margin = (New-Pad 0 3 6 0) }
+    Set-DarkInput $ui.SvMetric
+    foreach ($m in $metrics) { [void]$ui.SvMetric.Items.Add($m.Label) }
+    $ui.SvMetric.SelectedIndex = [math]::Max(0, [array]::IndexOf(@($metrics | ForEach-Object { $_.Key }), $script:S.SurveyMetric))
+    $ui.SvMetric.Add_SelectedIndexChanged({
+            $script:S.SurveyMetric = (@(Get-SurveyMetrics))[$script:ui.SvMetric.SelectedIndex].Key
+            Update-SurveyAll
+        })
+    $ui.SvColors = New-Ctl ComboBox @{ DropDownStyle = 'DropDownList'; FlatStyle = 'Flat'; Width = 150; Margin = (New-Pad 0 3 6 0) }
+    Set-DarkInput $ui.SvColors
+    [void]$ui.SvColors.Items.AddRange(@('Colour-blind safe', 'Red to green'))
+    $ui.SvColors.SelectedIndex = $(if ($script:S.SurveyColors -eq 'classic') { 1 } else { 0 })
+    $ui.SvColors.Add_SelectedIndexChanged({
+            $script:S.SurveyColors = $(if ($script:ui.SvColors.SelectedIndex -eq 1) { 'classic' } else { 'safe' })
+            Update-SurveyAll
+        })
+    $ui.SvFilter = New-Ctl TextBox @{ Width = 170; Margin = (New-Pad 0 3 6 0) }
+    Set-DarkInput $ui.SvFilter
+    $ui.SvFilter.Add_TextChanged({ $script:SvFilter = $script:ui.SvFilter.Text; Update-SurveyAll })
+    $ui.SvTip.SetToolTip($ui.SvFilter, "Limits which access points count for the 'strongest AP' and 'APs heard' metrics.`nSame syntax as the Spectrum filter, e.g. 'ssid:corp band:5' or 'bssid:aa:bb:cc'.`nBlank = every AP heard.")
+    $secs = @(2, 3, 5, 10, 15)
+    $ui.SvSecs = New-Ctl ComboBox @{ DropDownStyle = 'DropDownList'; FlatStyle = 'Flat'; Width = 66; Margin = (New-Pad 0 3 6 0) }
+    Set-DarkInput $ui.SvSecs
+    foreach ($s in $secs) { [void]$ui.SvSecs.Items.Add("$s s") }
+    $ui.SvSecs.SelectedIndex = [math]::Max(0, [array]::IndexOf($secs, [int]$script:S.SurveyCaptureSec))
+    if ([array]::IndexOf($secs, [int]$script:S.SurveyCaptureSec) -lt 0) { $ui.SvSecs.SelectedIndex = 2 }
+    $ui.SvSecs.Add_SelectedIndexChanged({ $script:S.SurveyCaptureSec = @(2, 3, 5, 10, 15)[$script:ui.SvSecs.SelectedIndex] })
+    $ui.SvTip.SetToolTip($ui.SvSecs, 'How long to measure at each point. Signal is averaged over this time; longer gives the scan more time to find neighbouring APs.')
+    $chk = { param($t, $on) New-Ctl CheckBox @{ Text = $t; Checked = $on; ForeColor = $C.Text; AutoSize = $true; Cursor = 'Hand'; Margin = (New-Pad 8 5 4 0) } }
+    $ui.SvScan = & $chk 'Fresh scan at each point' ([bool]$script:S.SurveyScan)
+    $ui.SvScan.Add_CheckedChanged({ $script:S.SurveyScan = $script:ui.SvScan.Checked })
+    $ui.SvTip.SetToolTip($ui.SvScan, 'Asks the adapter to rescan when you click, so neighbouring APs are current. Scanning briefly takes the radio off your channel, which can cause a short latency spike or lost ping.')
+    $ui.SvHeat = & $chk 'Heat map' $true
+    $ui.SvHeat.Add_CheckedChanged({ $script:ui.SvMap.Invalidate() })
+    $ui.SvPins = & $chk 'Pins' $true
+    $ui.SvPins.Add_CheckedChanged({ $script:ui.SvMap.Invalidate() })
+    $ui.SvAps = & $chk 'APs (estimated)' $false
+    $ui.SvAps.Add_CheckedChanged({ $script:ui.SvMap.Invalidate() })
+    $ui.SvTip.SetToolTip($ui.SvAps, "Draws access points as diamonds (amber 2.4 GHz, blue 5 GHz, purple 6 GHz). Windows cannot tell where an AP is, so each is placed at the average of the points that heard it, weighted towards where it was loudest. Treat the spots as a rough guide; more points around an AP make it better.`nWith a pin selected, shows only the APs heard at that pin, with their signal there.`nThe AP filter applies. Without a selection, APs weaker than -80 dBm everywhere are left out.")
+    $ui.SvReachLbl = & $lbl 'Reach (% width)' 100
+    $ui.SvReach = New-Ctl NumericUpDown @{ Width = 62; Margin = (New-Pad 0 3 6 0) }
+    $ui.SvReach.Minimum = 1; $ui.SvReach.Maximum = 1000; $ui.SvReach.Value = 12
+    Set-DarkInput $ui.SvReach
+    $ui.SvReach.Add_ValueChanged({
+            if ($script:SvRebuilding) { return }
+            $sv = $script:Sv
+            $v = [double]$script:ui.SvReach.Value
+            $sv.ReachFrac = [math]::Min(1.0, [math]::Max(0.01, $(if ($sv.UnitPerWidth) { $v / $sv.UnitPerWidth } else { $v / 100.0 })))
+            $sv.Dirty = $true
+            Save-SurveyIfPath
+            Update-SurveyAll
+        })
+    $ui.SvTip.SetToolTip($ui.SvReach, 'How far from a measured spot the colour is carried before it fades out. Raise it if your points are far apart; lower it so the map does not claim areas you did not measure.')
+    $bar2.Controls.AddRange(@((& $lbl 'Show' 40), $ui.SvMetric, (& $lbl 'Colours' 56), $ui.SvColors, (& $lbl 'AP filter' 60), $ui.SvFilter, (& $lbl 'Measure for' 76), $ui.SvSecs, $ui.SvScan, $ui.SvHeat, $ui.SvPins, $ui.SvAps, $ui.SvReachLbl, $ui.SvReach))
+
+    # Info line
+    $ui.SvInfo = New-Lbl '' $script:Fonts.Body $C.Muted @{ Dock = 'Fill'; TextAlign = 'MiddleLeft'; BackColor = $C.Panel }
+    $infoBar = New-Ctl Panel @{ Dock = 'Top'; Height = 26; BackColor = $C.Panel; Padding = (New-Pad 12 0 12 0) }
+    $infoBar.Controls.Add($ui.SvInfo)
+
+    # Points table (bottom)
+    $ui.SvList = New-Ctl ListView @{ Dock = 'Fill'; MultiSelect = $false }
+    Set-DarkListView $ui.SvList
+    $lvW = @(('#', 36), ('Time', 66), ('SSID', 130), ('BSSID', 120), ('Ch', 40), ('Signal (dBm)', 86), ('Best AP (dBm)', 96), ('APs ≥ threshold', 100), ('Util', 50), ('Ping', 70), ('Loss', 56), ('Rx (Mbps)', 76), ('Note', 160))
+    foreach ($cd in $lvW) { [void]$ui.SvList.Columns.Add($cd[0], $cd[1]) }
+    $ui.SvList.Add_SelectedIndexChanged({
+            if ($script:SvRebuilding) { return }
+            $lv = $script:ui.SvList
+            $script:SvSel = $(if ($lv.SelectedItems.Count -gt 0) { [int]$lv.SelectedItems[0].Tag } else { -1 })
+            Update-SurveyApList
+            $script:ui.SvMap.Invalidate()
+        })
+    $ui.SvList.Add_KeyDown({ param($s, $e) if ($e.KeyCode -eq 'Delete') { Remove-SurveySelected; $e.Handled = $true } })
+
+    # Dock order: Fill first, then edge controls (last added is outermost)
+    # Nearby APs for the selected point (right of the points table)
+    $ui.SvApList = New-Ctl ListView @{ Dock = 'Fill'; MultiSelect = $false }
+    Set-DarkListView $ui.SvApList
+    foreach ($cd in @(('SSID', 130), ('BSSID', 120), ('Band', 60), ('Ch', 40), ('Width', 56), ('dBm', 50), ('Util', 50))) { [void]$ui.SvApList.Columns.Add($cd[0], $cd[1]) }
+    $ui.SvApTitle = New-Lbl '' $script:Fonts.Body $C.Muted @{ Dock = 'Top'; Height = 22; TextAlign = 'MiddleLeft'; BackColor = $C.Panel }
+    $apBox = New-Ctl Panel @{ Dock = 'Right'; Width = 560; BackColor = $C.Panel }
+    $apBox.Controls.AddRange(@($ui.SvApList, $ui.SvApTitle))
+    $botSplit = New-Ctl Splitter @{ Dock = 'Right'; Width = 6; BackColor = $C.Border; MinExtra = 300; MinSize = 200 }
+    $bot = New-Ctl Panel @{ Dock = 'Bottom'; Height = 160; BackColor = $C.Panel }
+    $bot.Controls.AddRange(@($ui.SvList, $botSplit, $apBox))
+    Update-SurveyApList
+
+    $ui.SvBot = $bot
+    $Page.Controls.AddRange(@($map, $infoBar, $bar2, $bar1, $bot))
+
+    $script:SvTimer = New-Object System.Windows.Forms.Timer; $script:SvTimer.Interval = 250
+    $script:SvTimer.Add_Tick({ try { Invoke-SurveyTick } catch { $script:SvTimer.Stop(); $script:SvCap = $null; Set-SurveyInfo "Measurement failed: $($_.Exception.Message)" $true } })
+
+    # Buttons
+    $ui.SvLoad.Add_Click({
+            try {
+                if (-not (Confirm-SurveyDiscard 'before loading another floor plan')) { return }
+                $p = Select-SurveyImage
+                if ($p) { Open-SurveyImage $p }
+            } catch { Set-SurveyInfo "Could not load that image: $($_.Exception.Message)" $true }
+        })
+    $ui.SvOpen.Add_Click({
+            try {
+                if (-not (Confirm-SurveyDiscard 'before opening another survey')) { return }
+                $dir = Get-SurveyFolder
+                $d = New-Object System.Windows.Forms.OpenFileDialog
+                $d.Title = 'Open survey'; $d.Filter = 'WLANMon survey (*.json)|*.json'
+                if (Test-Path -LiteralPath $dir) { $d.InitialDirectory = $dir }
+                if ($d.ShowDialog($script:ui.Form) -eq [System.Windows.Forms.DialogResult]::OK) { Open-SurveyFile $d.FileName }
+            } catch { Set-SurveyInfo "Could not open that survey: $($_.Exception.Message)" $true }
+        })
+    $ui.SvSave.Add_Click({ [void](Save-SurveyAs) })
+    $ui.SvExport.Add_Click({
+            try {
+                if (-not $script:Sv.Bmp) { Set-SurveyInfo 'Load a floor plan first.' $true; return }
+                $d = New-Object System.Windows.Forms.SaveFileDialog
+                $d.Title = 'Export heat map'; $d.Filter = 'PNG image (*.png)|*.png'; $d.DefaultExt = 'png'
+                $d.FileName = $(if ($script:Sv.Path) { [IO.Path]::GetFileNameWithoutExtension($script:Sv.Path) + ' heat map.png' } else { 'Survey heat map.png' })
+                if ($d.ShowDialog($script:ui.Form) -ne [System.Windows.Forms.DialogResult]::OK) { return }
+                Export-SurveyPng $d.FileName
+                Set-SurveyInfo "Exported $($d.FileName)" $false
+            } catch { Set-SurveyInfo "Export failed: $($_.Exception.Message)" $true }
+        })
+    $ui.SvScale.Add_Click({
+            if (-not $script:Sv.Bmp) { Set-SurveyInfo 'Load a floor plan first.' $true; return }
+            if ($script:SvMode -eq 'scale') {
+                $script:SvMode = 'sample'; $script:SvScalePts.Clear(); $script:ui.SvScale.Text = 'Set scale'
+                Update-SurveyInfo
+            } else {
+                $script:SvMode = 'scale'; $script:SvScalePts.Clear(); $script:ui.SvScale.Text = 'Cancel scale'
+                Set-SurveyInfo 'Click one end of a distance you know (a wall length, door to door), then the other end.' $false
+            }
+            $script:ui.SvMap.Invalidate()
+        })
+    $ui.SvDelete.Add_Click({ Remove-SurveySelected })
+    $ui.SvClear.Add_Click({
+            $sv = $script:Sv
+            if ($sv.Points.Count -eq 0) { return }
+            if ([System.Windows.Forms.MessageBox]::Show("Delete all $($sv.Points.Count) measured points from this survey?", 'WLANMon survey', 'YesNo', 'Warning') -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+            $sv.Points.Clear(); $script:SvSel = -1; $sv.Dirty = $true
+            Save-SurveyIfPath
+            Update-SurveyAll
+        })
+    Update-SurveyInfo
 }
 
 # --------------------------------------------------------------------------------------
